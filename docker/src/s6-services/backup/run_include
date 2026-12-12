@@ -25,6 +25,8 @@ path_to_filename() {
     local filename="${path_no_first_slash//\//-}"  # Replace slashes with dashes
 
     # Sanitize string to strictly match PBS archive name requirement.
+    # Note this is many-to-one (e.g. a.b and a_b both become a_b), so
+    # collisions between directories must be detected by the caller.
     filename="${filename//[^a-zA-Z0-9_-]/_}"
 
     echo "${filename}"
@@ -80,23 +82,35 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
         fi
     fi
 
-    # Construct the directory target list with the proxmox-backup-client syntax.
-    # This makes 1 .pxar file per path.
-    TARGETS=""
+    # Construct the directory target list with the proxmox-backup-client
+    # syntax. This makes 1 .pxar file per path. Targets are kept in an
+    # array so directory names containing spaces stay a single argument.
+    TARGETS=()
+    declare -A ARCHIVE_SOURCES=()
+    COLLISION=""
     for dir in "${BACKUP_DIRECTORIES[@]}"; do
-        TARGET=$(path_to_filename "$dir").pxar:$dir
-        TARGETS="${TARGETS} ${TARGET}"
+        archive="$(path_to_filename "$dir").pxar"
+        if [ -n "${ARCHIVE_SOURCES[${archive}]:-}" ]; then
+            COLLISION="directories '${ARCHIVE_SOURCES[${archive}]}' and '${dir}' both map to archive name '${archive}'"
+            break
+        fi
+        ARCHIVE_SOURCES["${archive}"]="$dir"
+        TARGETS+=("${archive}:${dir}")
     done
 
-    # Build the backup command we want to execute.
-    BACKUPCMD="proxmox-backup-client backup ${TARGETS}"
+    # Build the backup command as an argv array. Only the extra options
+    # variable is word-split, intentionally: it is a list of CLI options.
+    # Quoting inside it is not honoured, so option values containing
+    # spaces cannot be passed through it.
+    BACKUPCMD=(proxmox-backup-client backup "${TARGETS[@]}")
 
     if [ -n "$PBS_DATASTORE_NS" ]; then
-        BACKUPCMD+=" --ns ${PBS_DATASTORE_NS}"
+        BACKUPCMD+=(--ns "$PBS_DATASTORE_NS")
     fi
 
     if [ -n "$PBS_BACKUP_CMD_APPEND_EXTRA_OPTS" ]; then
-        BACKUPCMD+=" ${PBS_BACKUP_CMD_APPEND_EXTRA_OPTS}"
+        read -ra EXTRA_OPTS <<< "$PBS_BACKUP_CMD_APPEND_EXTRA_OPTS"
+        BACKUPCMD+=("${EXTRA_OPTS[@]}")
     fi
 
     # Source the variables from the setup_check scripting include file.
@@ -106,7 +120,9 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
     # Print out the repository and backup command on first run only.
     if [ "${first_run}" -eq 1 ]; then
         echo -e "## Backing up to repository: \n# ${PBS_REPOSITORY}\n"
-        echo -e "## Executing backup command: \n# ${BACKUPCMD}\n"
+        printf '## Executing backup command: \n# '
+        printf '%q ' "${BACKUPCMD[@]}"
+        printf '\n\n'
     fi
 
     # A failed start ping must not abort the backup itself.
@@ -115,9 +131,19 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
             || echo "Warning: healthchecks start ping failed, continuing with backup."
     fi
 
-    # Run the actual backup command.
-    ${BACKUPCMD} 2>&1
-    BACKUP_EXIT_CODE=$?
+    if [ -n "$COLLISION" ]; then
+        # Fail before invoking the client: two sources writing the same
+        # archive name in one snapshot would at best error and at worst
+        # silently drop one directory from the backup. Failure signalling
+        # below still fires so the operator finds out.
+        echo "Error: backup directory name collision: ${COLLISION}."
+        echo "Rename one of the directories so their archive names differ. Backup not attempted."
+        BACKUP_EXIT_CODE=1
+    else
+        # Run the actual backup command.
+        "${BACKUPCMD[@]}" 2>&1
+        BACKUP_EXIT_CODE=$?
+    fi
 
     # Run post backup user hooks
     if [ "${BACKUP_EXIT_CODE}" -eq 0 ]; then

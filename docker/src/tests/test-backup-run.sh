@@ -2,8 +2,8 @@
 # Regression tests for the backup run script (run_include) using stub
 # proxmox-backup-client, curl and send-mail-notification binaries.
 # Covers failure signalling with and without hooks, last-success marker
-# semantics, healthcheck start-ping failure, and CRON_BACKUP_ONLY gating.
-# Later commits extend this file.
+# semantics, healthcheck start-ping failure, directory names with spaces,
+# archive name collisions, and CRON_BACKUP_ONLY gating.
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUN_INCLUDE="${script_dir}/../s6-services/backup/run_include"
@@ -175,6 +175,38 @@ assert_eq "0" "$rc" "backup still succeeds"
 assert_file_contains "$CLIENT_LOG" "ARG:backup" "backup client was invoked"
 assert_file_nonempty "$SUCCESS" "last-success marker written"
 assert_file_contains "$OUT" "healthchecks start ping failed" "start ping failure logged as warning"
+
+echo "=== directory name with a space stays a single argument ==="
+setup_case space-dir
+mkdir -p "${BACKUPS}/my data"
+export PBS_DATASTORE_NS="my namespace"
+export PBS_BACKUP_CMD_APPEND_EXTRA_OPTS="--include-dev /some/path"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "backup succeeds"
+# The whole target must arrive as one argv element, spaces included.
+if grep -qF "my_data.pxar:${BACKUPS}/my data/" "$CLIENT_LOG" \
+    && ! grep -qxF "ARG:data/" "$CLIENT_LOG"; then
+    pass "space directory target is a single argument"
+else
+    fail "space directory target is a single argument"
+    cat "$CLIENT_LOG"
+fi
+assert_file_contains "$CLIENT_LOG" "ARG:my namespace" "namespace is a single argument"
+assert_file_contains "$CLIENT_LOG" "ARG:--include-dev" "extra opts are word-split (first)"
+assert_file_contains "$CLIENT_LOG" "ARG:/some/path" "extra opts are word-split (second)"
+
+echo "=== sanitised archive name collision fails before invoking the client ==="
+setup_case collision
+mkdir -p "${BACKUPS}/a.b" "${BACKUPS}/a_b"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+if [ "$rc" -ne 0 ]; then pass "collision exits non-zero"; else fail "collision exits non-zero (got 0)"; fi
+assert_file_absent_or_empty "$CLIENT_LOG" "backup client not invoked on collision"
+assert_file_contains "$OUT" "collision" "collision explained in output"
+assert_file_contains "$MAIL_LOG" "MAIL:FAILURE" "failure email sent on collision"
+assert_file_contains "$CURL_LOG" "/1" "healthcheck finish ping sent on collision"
+assert_file_absent_or_empty "$SUCCESS" "last-success marker not updated on collision"
 
 echo "=== CRON_BACKUP_ONLY=1 skips initial backup, cron run still happens ==="
 setup_case cron-only
