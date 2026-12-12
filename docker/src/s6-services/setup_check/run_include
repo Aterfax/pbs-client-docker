@@ -1,33 +1,88 @@
 #!/usr/bin/with-contenv bash
 # shellcheck shell=bash
 
-# If an API key is set we should use it over any password / username.
-if [ -n "$PBS_API_KEY_SECRET" ]; then
-    PBS_PASSWORD="${PBS_API_KEY_SECRET}"
-fi
+# Secret sources. proxmox-backup-client natively reads PBS_PASSWORD and
+# PBS_ENCRYPTION_PASSWORD, or either name with _FD, _FILE or _CMD
+# appended, first defined winning in that order. PBS_API_KEY_SECRET and
+# PBS_API_KEY_SECRET_FILE are container aliases for PBS_PASSWORD and
+# PBS_PASSWORD_FILE, and win over them. Empty means unset, so an empty
+# variable cannot shadow a _FILE source in the client.
+for v in PBS_PASSWORD{,_FD,_FILE,_CMD} PBS_ENCRYPTION_PASSWORD{,_FD,_FILE,_CMD} PBS_API_KEY_SECRET{,_FILE}; do
+    [ -n "${!v:-}" ] || unset "$v"
+done
 
-if [ -n "$PBS_API_KEY_NAME" ]; then
+if [ -n "${PBS_API_KEY_SECRET:-}" ]; then
+    export PBS_PASSWORD="$PBS_API_KEY_SECRET"
+    unset PBS_PASSWORD_FD PBS_PASSWORD_FILE PBS_PASSWORD_CMD
+elif [ -n "${PBS_API_KEY_SECRET_FILE:-}" ]; then
+    export PBS_PASSWORD_FILE="$PBS_API_KEY_SECRET_FILE"
+    unset PBS_PASSWORD PBS_PASSWORD_FD PBS_PASSWORD_CMD
+fi
+export PBS_PASSWORD{,_FD,_FILE,_CMD} PBS_ENCRYPTION_PASSWORD{,_FD,_FILE,_CMD}
+
+# Fail early on a secret source the client cannot use, and warn when
+# several are set and all but the first are ignored. _CMD is not run
+# here: the client runs it when needed and reports failure then.
+check_secret() { # $1 = PBS_PASSWORD or PBS_ENCRYPTION_PASSWORD, $2 = required|optional, $3 = extra hint
+    local sources=() v winner
+    for v in "$1" "$1_FD" "$1_FILE" "$1_CMD"; do
+        [ -n "${!v:-}" ] && sources+=("$v")
+    done
+    if [ "${#sources[@]}" -eq 0 ]; then
+        if [ "$2" = required ]; then
+            echo "Error: no $1 source is set. Set one of $1, $1_FD, $1_FILE or $1_CMD${3:-}."
+            exit 1
+        fi
+        echo "Warning: no $1 source is set. Encrypted backups will fail until one is set, as expected on first run before the generated password is saved."
+        return 0
+    fi
+    winner="${sources[0]}"
+    [ "${#sources[@]}" -gt 1 ] && echo "Warning: ${sources[*]} are all set; only $winner is used."
+    case "$winner" in
+        *_FD)
+            if ! [[ "${!winner}" =~ ^[0-9]+$ && -r "/proc/self/fd/${!winner}" ]]; then
+                echo "Error: $winner must be a readable file descriptor."
+                exit 1
+            fi
+            ;;
+        *_FILE)
+            if [ ! -r "${!winner}" ]; then
+                echo "Error: $winner file '${!winner}' is not readable."
+                exit 1
+            fi
+            ;;
+    esac
+}
+
+if [ -n "${PBS_API_KEY_NAME:-}" ]; then
     PBS_USER="${PBS_API_KEY_NAME}"
 fi
 
-if [ -z "$PBS_USER" ]; then
+if [ -z "${PBS_USER:-}" ]; then
     echo "Error: PBS_USER is not set. This variable is required, please ensure it is set, or set PBS_API_KEY_NAME."
     exit 1
 fi
 
-if [ -z "$PBS_ENDPOINT" ]; then
+if [ -z "${PBS_ENDPOINT:-}" ]; then
     echo "Error: PBS_ENDPOINT is not set. This variable is required, please ensure it is set."
     exit 1
 fi
 
-if [ -z "$PBS_DATASTORE" ]; then
+if [ -z "${PBS_DATASTORE:-}" ]; then
     echo "Error: PBS_DATASTORE is not set. This variable is required, please ensure it is set."
     exit 1
 fi
 
-if [ -z "$PBS_PASSWORD" ]; then
-    echo "Error: PBS_PASSWORD is not set. This variable is required, please ensure it is set, or set PBS_API_KEY_SECRET."
-    exit 1
+check_secret PBS_PASSWORD required ", or PBS_API_KEY_SECRET or PBS_API_KEY_SECRET_FILE"
+if [ "${UNENCRYPTED:-}" = "1" ]; then
+    for v in PBS_ENCRYPTION_PASSWORD{,_FD,_FILE,_CMD}; do
+        if [ -n "${!v:-}" ]; then
+            echo "Warning: $v is set but UNENCRYPTED=1, so it is unused."
+            break
+        fi
+    done
+else
+    check_secret PBS_ENCRYPTION_PASSWORD optional
 fi
 
 # Default to self-hosted if variable is unset
@@ -50,7 +105,6 @@ if [[ -n "${HEALTHCHECKSHOSTNAME// }" && -n "${HEALTHCHECKSUUID// }" ]]; then
     export HEALTHCHECKSURL
 fi
 
-export PBS_PASSWORD="${PBS_PASSWORD}"
 export PBS_REPOSITORY="${PBS_USER}@${PBS_ENDPOINT}:${PBS_DATASTORE}"
 
 # Timeout value must be a positive whole number if set
