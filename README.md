@@ -101,21 +101,21 @@ The following environment variables can be configured to customize the behavior 
 
 | Variable Name                         | Default Docker Compose Value           | Valid Values                       | Description                                                          |
 | ------------------------------------- | -------------------------------------- | ---------------------------------- | -------------------------------------------------------------------- |
-| **PBS_ENCRYPTION_PASSWORD**           | `123456789abcdefghijklmn`              | A string                           | Required: Password for encrypting backups.                           |
+| **PBS_ENCRYPTION_PASSWORD**           | `CHANGE_ME`              | A string                           | Required: Password for encrypting backups.                           |
 | **PBS_ENDPOINT**                      | `pbs.mydomain.com`                     | Valid hostname or IP               | Required: PBS server endpoint.                                       |
 | **PBS_DATASTORE**                     | `test-datastore`                       | Any valid PBS datastore name       | Required: Target datastore on the PBS server.                        |
 | **CRON_SCHEDULE**                     | `0 */4 * * *`                          | Any valid cron expression          | Required: Schedule for automatic backups.                            |
 | **CRON_BACKUP_ONLY**                  | `0`                                    | `0` or `1`                         | Optional: `1` to skip backup on startup, `0` to run immediately.     |
 | **UNENCRYPTED**                       | `0`                                    | `0` or `1`                         | Optional: `1` to allow unencrypted backups (not recommended).        |
 | **PBS_API_KEY_NAME**                  | `username@pam!test`                    | Valid PBS API key name             | Optional: API key name; preferred over PBS_USER/PBS_PASSWORD.        |
-| **PBS_API_KEY_SECRET**                | `4054356a-f1a6-441e-86fc-e338367db185` | Valid PBS API key secret           | Optional: Secret for PBS_API_KEY_NAME.                               |
+| **PBS_API_KEY_SECRET**                | `00000000-0000-0000-0000-000000000000` | Valid PBS API key secret           | Optional: Secret for PBS_API_KEY_NAME.                               |
 | **PBS_USER**                          | *(empty)*                              | PBS username                       | Optional: Only required if API key is not set.                       |
 | **PBS_PASSWORD**                      | *(empty)*                              | PBS password                       | Optional: Only required if API key is not set.                       |
 | **PBS_FINGERPRINT**                   | *(empty)*                              | SHA1 fingerprint                   | Optional: Required if using a self-signed SSL certificate.           |
 | **PBS_DATASTORE_NS**                  | `test`                                 | Any string                         | Optional: Namespace within datastore.                                |
 | **PBS_BACKUP_CMD_APPEND_EXTRA_OPTS**  | *(empty)*                              | Any valid PBS CLI option           | Optional: Extra options appended to `proxmox-backup-client backup`. Word-split on spaces; quoting is not honoured, so option values containing spaces cannot be passed this way. |
 | **PBS_RESTORE_CMD_APPEND_EXTRA_OPTS** | *(empty)*                              | Any valid PBS CLI option           | Optional: Extra options appended to `proxmox-backup-client restore`. |
-| **HEALTHCHECKSUUID**                  | `aa7b0de3-2c17-4fce-b051-388a5415e656` | Valid UUID                         | Optional: Healthchecks.io UUID for monitoring.                       |
+| **HEALTHCHECKSUUID**                  | `00000000-0000-0000-0000-000000000000` | Valid UUID                         | Optional: Healthchecks.io UUID for monitoring.                       |
 | **HEALTHCHECKSHOSTNAME**              | `https://healthchecks.mydomain.com`    | Valid URL                          | Optional: Healthchecks.io host.                                      |
 | **HEALTHCHECKS_SELF_HOSTED**          | `true`                                 | `true` or `false`                  | Optional: Whether Healthchecks.io is self-hosted.                    |
 | **HEALTHCHECKS_PING_ENDPOINT_DIR**    | *(empty / ping default)*               | Any string                         | Optional: Subdirectory for ping endpoint; defaults to `ping`.        |

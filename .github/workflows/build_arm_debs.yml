@@ -18,6 +18,10 @@ on:
           - ubuntu:noble
           - ubuntu:jammy
 
+# Least privilege: jobs only get write scopes where explicitly granted.
+permissions:
+  contents: read
+
 jobs:
   build-arm64-cross:
     runs-on: ubuntu-24.04
@@ -28,6 +32,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           submodules: recursive
+          persist-credentials: false
 
       # Enable QEMU for cross-build
       - name: Set up QEMU
