@@ -92,6 +92,10 @@ For more in depth instructions, see: [Using-the-DockerHub-provided-image](#Using
 
 ## Configuration
 
+### Secrets from files
+
+Secrets do not have to be plain environment variables. `PBS_PASSWORD_FILE`, `PBS_API_KEY_SECRET_FILE` and `PBS_ENCRYPTION_PASSWORD_FILE` read the secret from a file instead, for example a Docker secret mounted at `/run/secrets/...`, which keeps it out of your `.env` file and git history. Clear the plain variable when using its `_FILE` variant: if both are set the plain variable wins and a warning is logged. The PBS client also natively supports `_FD` and `_CMD` variants of `PBS_PASSWORD` and `PBS_ENCRYPTION_PASSWORD` (read from a file descriptor, or from a command's stdout); precedence is plain, then `_FD`, then `_FILE`, then `_CMD`, and the API key secret variables win over the password variables. An unreadable `_FILE` or invalid `_FD` fails startup checks with an error naming the variable. No encryption password source only warns, since first run generates one for you to save; an encryption source set alongside `UNENCRYPTED=1` warns as unused.
+
 ### Master key
 
 The PBS client supports an optional RSA master key pair. If ``master-public.pem`` is present in the container config directory (``/root/.config/proxmox-backup/``), every snapshot also stores ``rsa-encrypted.key``: a copy of your backup encryption key, encrypted with the master public key. Anyone holding ``master-private.pem`` and its password can recover the encryption key from any such snapshot, which is useful if the encryption key is lost, but it is also a second decryption route for every backup. It only provides independent recovery if ``master-private.pem`` is moved offline, away from the machine and the backup server; left beside ``encryption-key.json`` it adds exposure without adding recovery options. See the [PBS backup client documentation](https://pbs.proxmox.com/docs/backup-client.html) for how master keys work.
@@ -116,6 +120,7 @@ The following environment variables can be configured to customize the behavior 
 | Variable Name                         | Default Docker Compose Value           | Valid Values                       | Description                                                          |
 | ------------------------------------- | -------------------------------------- | ---------------------------------- | -------------------------------------------------------------------- |
 | **PBS_ENCRYPTION_PASSWORD**           | `CHANGE_ME`              | A string                           | Required: Password for encrypting backups.                           |
+| **PBS_ENCRYPTION_PASSWORD_FILE**      | *(unset)*                | Path to a readable file            | Optional: Read the encryption password from a file, e.g. a Docker secret. Plain variable wins if both are set. See [Secrets from files](#secrets-from-files). |
 | **PBS_ENDPOINT**                      | `pbs.mydomain.com`                     | Valid hostname or IP               | Required: PBS server endpoint.                                       |
 | **PBS_DATASTORE**                     | `test-datastore`                       | Any valid PBS datastore name       | Required: Target datastore on the PBS server.                        |
 | **CRON_SCHEDULE**                     | `0 */4 * * *`                          | Any valid cron expression          | Required: Schedule for automatic backups.                            |
@@ -124,8 +129,10 @@ The following environment variables can be configured to customize the behavior 
 | **PBS_MASTER_KEY**                    | `on` (when unset)                      | `on`, `off`, or unset              | Optional: RSA master key behaviour. Unset or `on` is the default and preserves previous behaviour, generating a pair if missing; `off` is the explicit opt-out, never generates, and renames an existing `master-public.pem` aside so backups stop embedding `rsa-encrypted.key`. See [Master key](#master-key). |
 | **PBS_API_KEY_NAME**                  | `username@pam!test`                    | Valid PBS API key name             | Optional: API key name; preferred over PBS_USER/PBS_PASSWORD.        |
 | **PBS_API_KEY_SECRET**                | `00000000-0000-0000-0000-000000000000` | Valid PBS API key secret           | Optional: Secret for PBS_API_KEY_NAME.                               |
+| **PBS_API_KEY_SECRET_FILE**           | *(unset)*                | Path to a readable file            | Optional: Read the API key secret from a file, e.g. a Docker secret. Plain variable wins if both are set. |
 | **PBS_USER**                          | *(empty)*                              | PBS username                       | Optional: Only required if API key is not set.                       |
 | **PBS_PASSWORD**                      | *(empty)*                              | PBS password                       | Optional: Only required if API key is not set.                       |
+| **PBS_PASSWORD_FILE**                 | *(unset)*                              | Path to a readable file            | Optional: Read the PBS password from a file, e.g. a Docker secret. Plain variable wins if both are set. |
 | **PBS_FINGERPRINT**                   | *(empty)*                              | SHA1 fingerprint                   | Optional: Required if using a self-signed SSL certificate.           |
 | **PBS_DATASTORE_NS**                  | `test`                                 | Any string                         | Optional: Namespace within datastore.                                |
 | **PBS_BACKUP_CMD_APPEND_EXTRA_OPTS**  | *(empty)*                              | Any valid PBS CLI option           | Optional: Extra options appended to `proxmox-backup-client backup`. Word-split on spaces; quoting is not honoured, so option values containing spaces cannot be passed this way. |

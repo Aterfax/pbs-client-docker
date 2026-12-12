@@ -35,6 +35,9 @@ jobs:
       - name: Test key setup master key modes.
         run: bash docker/src/tests/test-key-setup.sh
 
+      - name: Test setup check secret sources.
+        run: bash docker/src/tests/test-setup-check.sh
+
       - name: Force permissions fix.
         run: sudo apt-get update && sudo apt-get install dos2unix -y && cd docker && bash dos2unix.sh
 
