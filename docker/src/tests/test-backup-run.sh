@@ -1,11 +1,14 @@
 #!/bin/bash
 # Regression tests for the backup run script (run_include) using stub
 # proxmox-backup-client, curl and send-mail-notification binaries.
-# Covers failure signalling with hooks configured and healthcheck
-# start-ping failure. Later commits extend this file.
+# Covers failure signalling with and without hooks, last-success marker
+# semantics, healthcheck start-ping failure, and CRON_BACKUP_ONLY gating.
+# Later commits extend this file.
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUN_INCLUDE="${script_dir}/../s6-services/backup/run_include"
+BACKUPNOW="${script_dir}/../helper_scripts/backupnow"
+LASTBACKUP="${script_dir}/../helper_scripts/lastbackup"
 
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TMP_ROOT"' EXIT
@@ -126,10 +129,41 @@ mkdir -p "${BACKUPS}/data1"
 make_pre_hook
 export STUB_EXIT="7"
 rc="$(run_backup)"
+assert_eq "7" "$rc" "exit code is the backup exit code"
 assert_file_contains "$MAIL_LOG" "MAIL:FAILURE" "failure email sent despite hook"
 assert_file_contains "$CURL_LOG" "/start" "healthcheck start ping sent"
 assert_file_contains "$CURL_LOG" "/7" "healthcheck finish ping sent with failure code"
+assert_file_absent_or_empty "$SUCCESS" "last-success marker not updated on failure"
+assert_file_exists "$ATTEMPT" "attempt marker exists so cron still runs"
 
+echo "=== no hook, backup fails ==="
+setup_case nohook-fail
+mkdir -p "${BACKUPS}/data1"
+export STUB_EXIT="7"
+rc="$(run_backup)"
+assert_eq "7" "$rc" "exit code is the backup exit code"
+assert_file_contains "$MAIL_LOG" "MAIL:FAILURE" "failure email sent"
+assert_file_contains "$CURL_LOG" "/7" "healthcheck finish ping sent with failure code"
+assert_file_absent_or_empty "$SUCCESS" "last-success marker not updated on failure"
+lastbackup_out="$(bash "$LASTBACKUP")"
+assert_eq "No successful backup since container start yet." "$lastbackup_out" "lastbackup does not report the failure as a success"
+
+echo "=== backup succeeds, then a later failure leaves the timestamp alone ==="
+setup_case success-then-fail
+mkdir -p "${BACKUPS}/data1"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "success exits 0"
+assert_file_nonempty "$SUCCESS" "last-success marker written on success"
+assert_file_contains "$MAIL_LOG" "MAIL:SUCCESS" "success email sent"
+assert_file_contains "$CURL_LOG" "/0" "healthcheck finish ping sent with 0"
+success_stamp="$(cat "$SUCCESS")"
+lastbackup_out="$(bash "$LASTBACKUP")"
+assert_eq "$success_stamp" "$lastbackup_out" "lastbackup reports the successful backup"
+export STUB_EXIT="7"
+rc="$(run_backup)"
+assert_eq "7" "$rc" "later failure exits non-zero"
+assert_eq "$success_stamp" "$(cat "$SUCCESS")" "last-success timestamp unchanged by later failure"
 
 echo "=== healthcheck start ping failure does not abort the backup ==="
 setup_case hc-start-fail
@@ -139,8 +173,36 @@ export STUB_EXIT="0"
 rc="$(run_backup)"
 assert_eq "0" "$rc" "backup still succeeds"
 assert_file_contains "$CLIENT_LOG" "ARG:backup" "backup client was invoked"
+assert_file_nonempty "$SUCCESS" "last-success marker written"
 assert_file_contains "$OUT" "healthchecks start ping failed" "start ping failure logged as warning"
 
+echo "=== CRON_BACKUP_ONLY=1 skips initial backup, cron run still happens ==="
+setup_case cron-only
+mkdir -p "${BACKUPS}/data1"
+export CRON_BACKUP_ONLY="1"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "skipped initial backup exits 0"
+assert_file_absent_or_empty "$CLIENT_LOG" "client not invoked on skipped initial backup"
+assert_file_exists "$ATTEMPT" "attempt marker created by skipped initial run"
+# Simulate the cron invocation: same environment, marker now exists.
+rc="$(run_backup)"
+assert_eq "0" "$rc" "cron backup exits 0"
+assert_file_contains "$CLIENT_LOG" "ARG:backup" "cron backup invoked the client"
+assert_file_nonempty "$SUCCESS" "cron backup updated last-success marker"
+
+echo "=== backupnow runs despite CRON_BACKUP_ONLY=1 and propagates failure ==="
+setup_case backupnow-fail
+mkdir -p "${BACKUPS}/data1"
+export CRON_BACKUP_ONLY="1"
+export STUB_EXIT="5"
+export PBS_CLIENT_RUN_INCLUDE="$RUN_INCLUDE"
+bash "$BACKUPNOW" > "$OUT" 2>&1
+rc=$?
+assert_eq "5" "$rc" "backupnow exit code is the backup exit code"
+assert_file_contains "$CLIENT_LOG" "ARG:backup" "backupnow invoked the client"
+assert_file_absent_or_empty "$SUCCESS" "failed backupnow does not update last-success marker"
+unset PBS_CLIENT_RUN_INCLUDE
 
 echo
 if [ "$failures" -eq 0 ]; then

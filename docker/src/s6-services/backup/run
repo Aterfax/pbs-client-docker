@@ -11,12 +11,18 @@ output_to_log() {
 # Redirect all subsequent command outputs to output_to_log
 exec > >(output_to_log)
 
-# Set up error handling
-handle_error() {
-    local exit_code="$?"
-    echo -e "Error occurred (Exit code: $exit_code)"
-    exit "$exit_code"
-}
-trap handle_error ERR
-
+# Run the initial backup. run_include exits with the backup exit code so
+# cron and backupnow callers see failures, but this s6 oneshot must still
+# succeed: the cron-backup longrun service depends on this service, and
+# in s6-rc a failed oneshot prevents its dependents from starting. If
+# this wrapper propagated the failure, one failed initial backup would
+# stop cron from ever starting and no scheduled backup would run.
+# The failure has already been signalled by run_include (logs, email and
+# healthchecks where configured); log it again here and exit 0 so cron
+# starts and retries on schedule.
 /etc/s6-overlay/s6-rc.d/backup/run_include
+backup_exit_code=$?
+if [ "${backup_exit_code}" -ne 0 ]; then
+    echo "Initial backup failed with exit code ${backup_exit_code}. Cron service will still start so scheduled backups continue."
+fi
+exit 0
