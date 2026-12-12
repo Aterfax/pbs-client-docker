@@ -63,11 +63,11 @@ For more in depth instructions, see: [Using-the-DockerHub-provided-image](#Using
 
 * Run the image with the provided docker-compose file after amending it and the ``.env`` file where needed.
   * If allowing the container to conduct an auto setup, don't set a  ``PBS_ENCRYPTION_PASSWORD`` value yet as the container first run will autogenerate one for you.
-  * Supply your desired ``master-public.pem``, ``master-private.pem`` and ``encryption-key.json`` files with a matching ``PBS_ENCRYPTION_PASSWORD`` or allow the container to automatically generate these for you on first run.
+  * Supply your desired ``master-public.pem``, ``master-private.pem`` and ``encryption-key.json`` files with a matching ``PBS_ENCRYPTION_PASSWORD`` or allow the container to automatically generate these for you on first run. To run without a master key, set ``PBS_MASTER_KEY=off`` before first run; see [Master key](#master-key) below.
   * The required permissions in your PBS server instance for an API key will be "DatastoreBackup" and "DatastoreReader" on the appropriate path. Or you can supply a username and password combination which has these permissions - this is not recommended!
   * bind mount the folders or volumes you wish to backup into the container's ``/backups`` directiory.
 * **If you do allow automatic generation, passwords will be echoed to the container logs only once during first run!** Ensure you do not restart the container before saving these values.
-* Backup the ``master-public.pem``, ``master-private.pem`` and ``encryption-key.json`` files and passwords to a separate storage system accessible even if the machine / system being backed up or restored becomes inaccessible.
+* Backup the ``master-public.pem``, ``master-private.pem`` and ``encryption-key.json`` files and passwords to a separate storage system accessible even if the machine / system being backed up or restored becomes inaccessible. Without the encryption key and password, encrypted backups cannot be restored unless the master private key and its password are available.
 * Populate the environment file with the correct ``PBS_ENCRYPTION_PASSWORD`` value from the container logs or from your provided ``pem`` /  ``encryption-key.json`` files.
 * Restart the container and check the logs to confirm a successful backup.
   * You can start a backup with the ``backupnow`` command from inside the container, i.e. ``docker exec -it pbs-client backupnow``
@@ -91,6 +91,19 @@ For more in depth instructions, see: [Using-the-DockerHub-provided-image](#Using
 
 ## Configuration
 
+### Master key
+
+The PBS client supports an optional RSA master key pair. If ``master-public.pem`` is present in the container config directory (``/root/.config/proxmox-backup/``), every snapshot also stores ``rsa-encrypted.key``: a copy of your backup encryption key, encrypted with the master public key. Anyone holding ``master-private.pem`` and its password can recover the encryption key from any such snapshot, which is useful if the encryption key is lost, but it is also a second decryption route for every backup. It only provides independent recovery if ``master-private.pem`` is moved offline, away from the machine and the backup server; left beside ``encryption-key.json`` it adds exposure without adding recovery options. See the [PBS backup client documentation](https://pbs.proxmox.com/docs/backup-client.html) for how master keys work.
+
+The ``PBS_MASTER_KEY`` environment variable controls this:
+
+* **Unset or ``PBS_MASTER_KEY=on`` (the default):** the previous behaviour, unchanged. A master key pair is generated on first run if neither file exists, and an existing pair is kept and used. The generated master key password is echoed to the container logs once, like the encryption key password. Copy ``master-private.pem`` and its password offline and consider removing the private key from the container config directory afterwards.
+* **``PBS_MASTER_KEY=off``:** never generate a pair. If ``master-public.pem`` exists it is renamed aside to ``master-public.pem.disabled`` (never deleted, and never overwriting an existing file) so new backups stop embedding ``rsa-encrypted.key``. ``master-private.pem`` is left untouched.
+
+Nothing changes unless you opt out. To opt out, on a fresh or an existing install, set ``PBS_MASTER_KEY=off`` and restart the container (before first run on a fresh install, so no pair is generated). Note that snapshots taken while a master public key was present still contain ``rsa-encrypted.key``; they keep it until those snapshots are pruned, so keep ``master-private.pem`` protected for as long as such snapshots exist.
+
+If exactly one of ``master-private.pem`` and ``master-public.pem`` exists, key setup fails with an error rather than guessing, except in ``off`` mode where a lone public key is renamed aside as above. Any other ``PBS_MASTER_KEY`` value also fails startup key setup without generating anything.
+
 ### Common post installation configuration actions
 
 To be filled in.
@@ -107,6 +120,7 @@ The following environment variables can be configured to customize the behavior 
 | **CRON_SCHEDULE**                     | `0 */4 * * *`                          | Any valid cron expression          | Required: Schedule for automatic backups.                            |
 | **CRON_BACKUP_ONLY**                  | `0`                                    | `0` or `1`                         | Optional: `1` to skip backup on startup, `0` to run immediately.     |
 | **UNENCRYPTED**                       | `0`                                    | `0` or `1`                         | Optional: `1` to allow unencrypted backups (not recommended).        |
+| **PBS_MASTER_KEY**                    | `on` (when unset)                      | `on`, `off`, or unset              | Optional: RSA master key behaviour. Unset or `on` is the default and preserves previous behaviour, generating a pair if missing; `off` is the explicit opt-out, never generates, and renames an existing `master-public.pem` aside so backups stop embedding `rsa-encrypted.key`. See [Master key](#master-key). |
 | **PBS_API_KEY_NAME**                  | `username@pam!test`                    | Valid PBS API key name             | Optional: API key name; preferred over PBS_USER/PBS_PASSWORD.        |
 | **PBS_API_KEY_SECRET**                | `4054356a-f1a6-441e-86fc-e338367db185` | Valid PBS API key secret           | Optional: Secret for PBS_API_KEY_NAME.                               |
 | **PBS_USER**                          | *(empty)*                              | PBS username                       | Optional: Only required if API key is not set.                       |
