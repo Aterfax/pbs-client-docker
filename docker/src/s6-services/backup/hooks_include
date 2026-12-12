@@ -44,12 +44,15 @@ run_hook_dir() {
 
         echo "[user-hooks] run $hook"
 
-        set +e
-        # Pipe the script's stdout/stderr through sed to prefix every line with the hook path
+        # Pipe the script's stdout/stderr through sed to prefix every line with the hook path.
+        # Do not toggle errexit here: this file is sourced by the backup
+        # script, so a set -e would leak into the caller and abort it on
+        # the next failing command (e.g. the backup itself), skipping
+        # failure email and healthcheck signalling. PIPESTATUS capture
+        # works without it.
         timeout "$timeout" bash "$hook" 2>&1 | sed "s|^|[user-hooks][$hook] |"
         # Capture the first command in the pipe exit code
         rc=${PIPESTATUS[0]}
-        set -e
 
         if [ "$rc" -eq 0 ]; then
             echo "[user-hooks][$hook] Exited status $rc"

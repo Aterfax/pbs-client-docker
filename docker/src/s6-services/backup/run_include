@@ -5,7 +5,12 @@
 ulimit -n 65536
 ulimit -u 65536
 
-source /etc/s6-overlay/s6-rc.d/backup/hooks_include
+# Resolve sibling files relative to this script so the same layout works
+# in the container (/etc/s6-overlay/s6-rc.d/...) and in the repo tests.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/hooks_include"
 
 path_to_filename() {
     local path="$1"
@@ -19,7 +24,9 @@ path_to_filename() {
     echo "${filename}"
 }
 
-lastrunfile="/tmp/pbs_client_lastrun"
+# Overrides exist for the regression tests; production defaults unchanged.
+BACKUPS_DIR="${PBS_CLIENT_BACKUPS_DIR:-/backups}"
+lastrunfile="${PBS_CLIENT_LAST_SUCCESS_FILE:-/tmp/pbs_client_lastrun}"
 
 # Note the first evaluation is key and will initiate backup if the user opts
 # to allow the first backup or we're
@@ -30,7 +37,7 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${lastrunfile}" ]; then
 
     BACKUP_DIRECTORIES=()
     # Iterate over each subdirectory under /backup and add its full path to the array
-    for dir in /backups/*; do
+    for dir in "${BACKUPS_DIR}"/*; do
         if [[ -d "$dir" ]]; then
             BACKUP_DIRECTORIES+=("$dir/")
         fi
@@ -70,7 +77,8 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${lastrunfile}" ]; then
     fi
 
     # Source the variables from the setup_check scripting include file.
-    source /etc/s6-overlay/s6-rc.d/setup_check/run_include
+    # shellcheck source=/dev/null
+    source "${SCRIPT_DIR}/../setup_check/run_include"
 
     # Print out the repository and backup command on first run only.
     if [ ! -e "${lastrunfile}" ]; then
@@ -79,7 +87,8 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${lastrunfile}" ]; then
     fi
 
     if [ -n "$HEALTHCHECKSURL" ]; then
-        curl -fsS -m 10 --retry 5 -o /dev/null $HEALTHCHECKSURL/start
+        curl -fsS -m 10 --retry 5 -o /dev/null "${HEALTHCHECKSURL}/start" \
+            || echo "Warning: healthchecks start ping failed, continuing with backup."
     fi
 
     # Run the actual backup command.
@@ -102,19 +111,19 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${lastrunfile}" ]; then
         if [ "${BACKUP_EXIT_CODE}" -eq 0 ]; then
             if [ "${EMAIL_ON_SUCCESS:-0}" = "1" ]; then
                 echo "Sending email to confirm successful backup."
-                /usr/local/sbin/send-mail-notification "SUCCESS"
+                "$(command -v send-mail-notification || echo /usr/local/sbin/send-mail-notification)" "SUCCESS"
             fi
         else
             if [ "${EMAIL_ON_FAILURE:-1}" = "1" ]; then
                 echo "Sending email to confirm unsuccessful backup."
-                /usr/local/sbin/send-mail-notification "FAILURE"
+                "$(command -v send-mail-notification || echo /usr/local/sbin/send-mail-notification)" "FAILURE"
             fi
         fi
     fi
 
     if [ -n "$HEALTHCHECKSURL" ]; then
         # We pipe the exit code to healthchecks, if it isn't zero, a warning will fire.
-        curl -fsS -m 10 --retry 5 -o /dev/null ${HEALTHCHECKSURL}/${BACKUP_EXIT_CODE}
+        curl -fsS -m 10 --retry 5 -o /dev/null "${HEALTHCHECKSURL}/${BACKUP_EXIT_CODE}"
     fi
 elif [ "$CRON_BACKUP_ONLY" = "1" ]; then
     echo "CRON_BACKUP_ONLY=1, skipping container start up initial backup."
