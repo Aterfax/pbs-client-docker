@@ -8,8 +8,19 @@ on:
   workflow_dispatch:
 
 jobs:
+  # Publishing is gated on the same build, test and smoke checks that
+  # run on pull requests, for both the on-push and weekly scheduled runs.
+  test-amd64:
+    name: Test AMD64 image
+    uses: ./.github/workflows/docker-test.yml
+
+  test-arm64:
+    name: Test ARM64 image
+    uses: ./.github/workflows/docker-test-arm64.yml
+
   build-and-push-docker-image:
     name: Build Docker image and publish multi-arch
+    needs: [test-amd64, test-arm64]
     runs-on: ubuntu-latest
 
     steps:

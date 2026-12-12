@@ -3,17 +3,16 @@ name: Build Docker Image
 on:
   # run it during pull request
   pull_request:
-      
   workflow_dispatch:
+  # reusable so docker-publish.yml can gate publishing on these checks
+  workflow_call:
 
 jobs:
-  # define job to build and publish docker image
+  # define job to build and smoke test docker image
   build-docker-image:
-    name: Build Docker image only
-    # run only when code is compiling and tests are passing
+    name: Build and smoke test Docker image
     runs-on: ubuntu-latest
 
-    # steps to perform in job
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -24,6 +23,9 @@ jobs:
       - name: Test hooks validation.
         run: bash docker/src/tests/test-hooks-validation.sh
 
+      - name: Test backup run failure signalling.
+        run: bash docker/src/tests/test-backup-run.sh
+
       - name: Force permissions fix.
         run: sudo apt-get update && sudo apt-get install dos2unix -y && cd docker && bash dos2unix.sh
 
@@ -31,12 +33,65 @@ jobs:
       - name: Set up Docker Buildx
         id: buildx
         uses: docker/setup-buildx-action@v4
-      
+
       - name: Build image only
+        id: docker_build
         uses: docker/build-push-action@v7
         with:
           context: ./docker
           push: false
+          load: true
+          tags: pbs-client:test
 
-      - name: Image digest
-        run: echo ${{ steps.docker_build.outputs.digest }}
+      - name: Image ID
+        run: echo ${{ steps.docker_build.outputs.imageid }}
+
+      # Smoke test: the client binary must execute and the helper
+      # scripts must be present and executable in the built image.
+      - name: Smoke test client and helpers
+        run: |
+          docker run --rm --entrypoint proxmox-backup-client pbs-client:test version
+          docker run --rm --entrypoint /bin/bash pbs-client:test -c \
+            'test -x /usr/local/sbin/backupnow && test -x /usr/local/sbin/lastbackup && test -x /usr/local/sbin/restore-backup'
+
+      # Smoke test: the container must boot its s6 services and start
+      # cron with a fake configuration. UNENCRYPTED and CRON_BACKUP_ONLY
+      # avoid key generation and an initial backup attempt; no SMTP or
+      # healthchecks are configured, and the endpoint is unroutable, so
+      # nothing external is contacted.
+      - name: Smoke test container boot
+        run: |
+          docker run -d --name pbs-client-smoke \
+            -e UNENCRYPTED=1 \
+            -e CRON_BACKUP_ONLY=1 \
+            -e CRON_SCHEDULE='0 */4 * * *' \
+            -e PBS_ENDPOINT=pbs.example.invalid \
+            -e PBS_DATASTORE=test-datastore \
+            -e PBS_USER=backup@pbs \
+            -e PBS_PASSWORD=fake-password \
+            -e TZ=Etc/UTC \
+            pbs-client:test
+          for i in $(seq 1 30); do
+            if docker logs pbs-client-smoke 2>&1 | grep -q 'Cron service is now running'; then
+              echo "Cron service started."
+              docker logs pbs-client-smoke
+              exit 0
+            fi
+            if [ "$(docker inspect -f '{{.State.Running}}' pbs-client-smoke)" != "true" ]; then
+              echo "Container exited during boot."
+              docker logs pbs-client-smoke
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "Timed out waiting for cron service to start."
+          docker logs pbs-client-smoke
+          exit 1
+
+      - name: Dump smoke container logs on failure
+        if: failure()
+        run: docker logs pbs-client-smoke || true
+
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f pbs-client-smoke || true
