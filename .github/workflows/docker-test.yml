@@ -32,6 +32,9 @@ jobs:
       - name: Test backup run failure signalling.
         run: bash docker/src/tests/test-backup-run.sh
 
+      - name: Test key setup master key modes.
+        run: bash docker/src/tests/test-key-setup.sh
+
       - name: Force permissions fix.
         run: sudo apt-get update && sudo apt-get install dos2unix -y && cd docker && bash dos2unix.sh
 
