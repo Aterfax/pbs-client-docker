@@ -7,6 +7,10 @@ on:
   # reusable so docker-publish.yml can gate publishing on these checks
   workflow_call:
 
+# Least privilege: jobs only get write scopes where explicitly granted.
+permissions:
+  contents: read
+
 jobs:
   # define job to build and smoke test docker image
   build-docker-image:
@@ -16,6 +20,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Test CRON validation.
         run: bash docker/src/tests/test-cron-validation.sh
