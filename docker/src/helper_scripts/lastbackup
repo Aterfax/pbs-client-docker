@@ -13,10 +13,12 @@
 #        docker exec -it container_name bash
 # =============================================================================
 
-lastrunfile="/tmp/pbs_client_lastrun"
+# Holds the last successful backup timestamp only; failures never update it.
+# The override exists for the regression tests.
+lastrunfile="${PBS_CLIENT_LAST_SUCCESS_FILE:-/tmp/pbs_client_lastrun}"
 
 if [ -s "$lastrunfile" ]; then
     cat "$lastrunfile"
 else
-    echo "The first backup since container start has not happened yet."
+    echo "No successful backup since container start yet."
 fi

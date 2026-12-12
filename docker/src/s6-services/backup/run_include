@@ -1,11 +1,22 @@
 #!/usr/bin/with-contenv bash
 # shellcheck shell=bash
+# Runs one backup attempt and signals the outcome (email, healthchecks,
+# exit code). Executed (not sourced) by the backup s6 service, cron, and
+# the backupnow helper, so its exit code is the backup exit code: 0 only
+# if the backup succeeded, non-zero otherwise. The s6 service wrapper is
+# responsible for not letting a failed initial backup block cron.
 
-# Raise limits before running PBS
-ulimit -n 65536
-ulimit -u 65536
+# Raise limits before running PBS. Best effort only: a failure here must
+# not stop the backup from being attempted.
+ulimit -n 65536 2>/dev/null || true
+ulimit -u 65536 2>/dev/null || true
 
-source /etc/s6-overlay/s6-rc.d/backup/hooks_include
+# Resolve sibling files relative to this script so the same layout works
+# in the container (/etc/s6-overlay/s6-rc.d/...) and in the repo tests.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/hooks_include"
 
 path_to_filename() {
     local path="$1"
@@ -14,30 +25,51 @@ path_to_filename() {
     local filename="${path_no_first_slash//\//-}"  # Replace slashes with dashes
 
     # Sanitize string to strictly match PBS archive name requirement.
+    # Note this is many-to-one (e.g. a.b and a_b both become a_b), so
+    # collisions between directories must be detected by the caller.
     filename="${filename//[^a-zA-Z0-9_-]/_}"
 
     echo "${filename}"
 }
 
-lastrunfile="/tmp/pbs_client_lastrun"
+# Directory whose subdirectories are backed up. The override exists for
+# the regression tests; production always uses /backups.
+BACKUPS_DIR="${PBS_CLIENT_BACKUPS_DIR:-/backups}"
 
-# Note the first evaluation is key and will initiate backup if the user opts
-# to allow the first backup or we're
-if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${lastrunfile}" ]; then
+# Two separate markers:
+# - attemptfile gates scheduling: once it exists, cron and manual runs
+#   always attempt a backup, even if the first attempt failed or the
+#   initial backup was skipped with CRON_BACKUP_ONLY=1.
+# - successfile holds the timestamp of the last successful backup only.
+#   It is what lastbackup reports, so failures must never update it.
+attemptfile="${PBS_CLIENT_ATTEMPT_FILE:-/tmp/pbs_client_backup_attempted}"
+successfile="${PBS_CLIENT_LAST_SUCCESS_FILE:-/tmp/pbs_client_lastrun}"
+
+first_run=0
+[ -e "${attemptfile}" ] || first_run=1
+
+# Note the first evaluation is key and will initiate backup if the user
+# opts to allow the first backup, or on every run after the first.
+if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
+
+    # Mark the attempt up front so scheduled backups still run even if
+    # this attempt fails or dies part way through.
+    touch "${attemptfile}"
 
     # Run pre backup user hooks
     [ -n "$PRE_HOOK_DIR" ] && run_hook_dir "$PRE_HOOK_DIR"
 
     BACKUP_DIRECTORIES=()
-    # Iterate over each subdirectory under /backup and add its full path to the array
-    for dir in /backups/*; do
+    # Iterate over each subdirectory under the backups directory and add
+    # its full path to the array
+    for dir in "${BACKUPS_DIR}"/*; do
         if [[ -d "$dir" ]]; then
             BACKUP_DIRECTORIES+=("$dir/")
         fi
     done
 
     # Print the contents of the array if this is first run only.
-    if [ ! -e "${lastrunfile}" ]; then
+    if [ "${first_run}" -eq 1 ]; then
         echo "## Detected backup directories:"
         echo -e "#"
         if [ ${#BACKUP_DIRECTORIES[@]} -eq 0 ]; then
@@ -50,41 +82,68 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${lastrunfile}" ]; then
         fi
     fi
 
-    # Construct the directory target list with the proxmox-backup-client syntax.
-    # This makes 1 .pxar file per path.
-    TARGETS=""
+    # Construct the directory target list with the proxmox-backup-client
+    # syntax. This makes 1 .pxar file per path. Targets are kept in an
+    # array so directory names containing spaces stay a single argument.
+    TARGETS=()
+    declare -A ARCHIVE_SOURCES=()
+    COLLISION=""
     for dir in "${BACKUP_DIRECTORIES[@]}"; do
-        TARGET=$(path_to_filename "$dir").pxar:$dir
-        TARGETS="${TARGETS} ${TARGET}"
+        archive="$(path_to_filename "$dir").pxar"
+        if [ -n "${ARCHIVE_SOURCES[${archive}]:-}" ]; then
+            COLLISION="directories '${ARCHIVE_SOURCES[${archive}]}' and '${dir}' both map to archive name '${archive}'"
+            break
+        fi
+        ARCHIVE_SOURCES["${archive}"]="$dir"
+        TARGETS+=("${archive}:${dir}")
     done
 
-    # Build the backup command we want to execute. 
-    BACKUPCMD="proxmox-backup-client backup ${TARGETS}"
+    # Build the backup command as an argv array. Only the extra options
+    # variable is word-split, intentionally: it is a list of CLI options.
+    # Quoting inside it is not honoured, so option values containing
+    # spaces cannot be passed through it.
+    BACKUPCMD=(proxmox-backup-client backup "${TARGETS[@]}")
 
     if [ -n "$PBS_DATASTORE_NS" ]; then
-        BACKUPCMD+=" --ns ${PBS_DATASTORE_NS}"
+        BACKUPCMD+=(--ns "$PBS_DATASTORE_NS")
     fi
 
     if [ -n "$PBS_BACKUP_CMD_APPEND_EXTRA_OPTS" ]; then
-        BACKUPCMD+=" ${PBS_BACKUP_CMD_APPEND_EXTRA_OPTS}"
+        read -ra EXTRA_OPTS <<< "$PBS_BACKUP_CMD_APPEND_EXTRA_OPTS"
+        BACKUPCMD+=("${EXTRA_OPTS[@]}")
     fi
 
     # Source the variables from the setup_check scripting include file.
-    source /etc/s6-overlay/s6-rc.d/setup_check/run_include
+    # shellcheck source=/dev/null
+    source "${SCRIPT_DIR}/../setup_check/run_include"
 
     # Print out the repository and backup command on first run only.
-    if [ ! -e "${lastrunfile}" ]; then
+    if [ "${first_run}" -eq 1 ]; then
         echo -e "## Backing up to repository: \n# ${PBS_REPOSITORY}\n"
-        echo -e "## Executing backup command: \n# ${BACKUPCMD}\n"
+        printf '## Executing backup command: \n# '
+        printf '%q ' "${BACKUPCMD[@]}"
+        printf '\n\n'
     fi
 
+    # A failed start ping must not abort the backup itself.
     if [ -n "$HEALTHCHECKSURL" ]; then
-        curl -fsS -m 10 --retry 5 -o /dev/null $HEALTHCHECKSURL/start
+        curl -fsS -m 10 --retry 5 -o /dev/null "${HEALTHCHECKSURL}/start" \
+            || echo "Warning: healthchecks start ping failed, continuing with backup."
     fi
 
-    # Run the actual backup command.
-    ${BACKUPCMD} 2>&1
-    BACKUP_EXIT_CODE=$?
+    if [ -n "$COLLISION" ]; then
+        # Fail before invoking the client: two sources writing the same
+        # archive name in one snapshot would at best error and at worst
+        # silently drop one directory from the backup. Failure signalling
+        # below still fires so the operator finds out.
+        echo "Error: backup directory name collision: ${COLLISION}."
+        echo "Rename one of the directories so their archive names differ. Backup not attempted."
+        BACKUP_EXIT_CODE=1
+    else
+        # Run the actual backup command.
+        "${BACKUPCMD[@]}" 2>&1
+        BACKUP_EXIT_CODE=$?
+    fi
 
     # Run post backup user hooks
     if [ "${BACKUP_EXIT_CODE}" -eq 0 ]; then
@@ -93,36 +152,42 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${lastrunfile}" ]; then
         echo "Backup failed, skipping post hooks"
     fi
 
-    # First run touches the file. Backups will set the date.
-    echo "$(date +"%Y-%m-%d %H:%M:%S")" > "${lastrunfile}"
+    # Only a successful backup updates the last-success timestamp.
+    if [ "${BACKUP_EXIT_CODE}" -eq 0 ]; then
+        echo "$(date +"%Y-%m-%d %H:%M:%S")" > "${successfile}"
+    fi
 
-    # Only attempt email if SMTP_HOST is defined and not empty
+    # Only attempt email if SMTP_HOST is defined and not empty. A mail
+    # failure is logged but never changes the backup outcome.
     if [ -n "${SMTP_HOST:-}" ]; then
-        # Send email if needed
+        SEND_MAIL="$(command -v send-mail-notification || echo /usr/local/sbin/send-mail-notification)"
         if [ "${BACKUP_EXIT_CODE}" -eq 0 ]; then
             if [ "${EMAIL_ON_SUCCESS:-0}" = "1" ]; then
                 echo "Sending email to confirm successful backup."
-                /usr/local/sbin/send-mail-notification "SUCCESS"
+                "$SEND_MAIL" "SUCCESS" || echo "Warning: failed to queue success email notification."
             fi
         else
             if [ "${EMAIL_ON_FAILURE:-1}" = "1" ]; then
                 echo "Sending email to confirm unsuccessful backup."
-                /usr/local/sbin/send-mail-notification "FAILURE"
+                "$SEND_MAIL" "FAILURE" || echo "Warning: failed to queue failure email notification."
             fi
         fi
     fi
 
     if [ -n "$HEALTHCHECKSURL" ]; then
         # We pipe the exit code to healthchecks, if it isn't zero, a warning will fire.
-        curl -fsS -m 10 --retry 5 -o /dev/null ${HEALTHCHECKSURL}/${BACKUP_EXIT_CODE}
+        curl -fsS -m 10 --retry 5 -o /dev/null "${HEALTHCHECKSURL}/${BACKUP_EXIT_CODE}" \
+            || echo "Warning: healthchecks finish ping failed."
     fi
+
+    exit "${BACKUP_EXIT_CODE}"
 elif [ "$CRON_BACKUP_ONLY" = "1" ]; then
     echo "CRON_BACKUP_ONLY=1, skipping container start up initial backup."
-elif [ "$CRON_BACKUP_ONLY" != "0" ] && [ "$CRON_BACKUP_ONLY" != "1" ]; then 
+    # Still mark the attempt gate as passed so cron runs scheduled backups.
+    touch "${attemptfile}"
+    exit 0
+else
     echo "CRON_BACKUP_ONLY set to invalid value, skipping container start up initial backup."
+    touch "${attemptfile}"
+    exit 0
 fi
-
-# Set this so backups always happen after the first run via CRON given logic above.
-# The date may also be useful for something like a health check if I write it...
-# First run touches the file. Backups will set the date.
-touch "${lastrunfile}"

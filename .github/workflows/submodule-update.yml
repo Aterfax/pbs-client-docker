@@ -11,6 +11,9 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      # Needed to dispatch the test workflows on the update branch: PRs
+      # created with GITHUB_TOKEN do not trigger pull_request workflows.
+      actions: write
     
     steps:
       - name: Checkout repository

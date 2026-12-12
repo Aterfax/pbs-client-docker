@@ -1,0 +1,246 @@
+#!/bin/bash
+# Regression tests for the backup run script (run_include) using stub
+# proxmox-backup-client, curl and send-mail-notification binaries.
+# Covers failure signalling with and without hooks, last-success marker
+# semantics, healthcheck start-ping failure, directory names with spaces,
+# archive name collisions, and CRON_BACKUP_ONLY gating.
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUN_INCLUDE="${script_dir}/../s6-services/backup/run_include"
+BACKUPNOW="${script_dir}/../helper_scripts/backupnow"
+LASTBACKUP="${script_dir}/../helper_scripts/lastbackup"
+
+TMP_ROOT="$(mktemp -d)"
+trap 'rm -rf "$TMP_ROOT"' EXIT
+
+STUB_BIN="${TMP_ROOT}/bin"
+mkdir -p "$STUB_BIN"
+
+cat > "${STUB_BIN}/proxmox-backup-client" <<'EOF'
+#!/bin/bash
+printf 'ARG:%s\n' "$@" >> "$STUB_CLIENT_LOG"
+echo "stub proxmox-backup-client output"
+exit "${STUB_EXIT:-0}"
+EOF
+
+cat > "${STUB_BIN}/curl" <<'EOF'
+#!/bin/bash
+url="${!#}"
+echo "CURL:${url}" >> "$STUB_CURL_LOG"
+if [ "${STUB_CURL_FAIL_START:-0}" = "1" ] && [[ "$url" == */start ]]; then
+    exit 22
+fi
+exit 0
+EOF
+
+cat > "${STUB_BIN}/send-mail-notification" <<'EOF'
+#!/bin/bash
+echo "MAIL:$1" >> "$STUB_MAIL_LOG"
+exit 0
+EOF
+
+chmod +x "${STUB_BIN}/proxmox-backup-client" "${STUB_BIN}/curl" "${STUB_BIN}/send-mail-notification"
+
+failures=0
+
+pass() { echo "PASS: $1"; }
+fail() { echo "FAIL: $1"; failures=$((failures + 1)); }
+
+assert_eq() { # expected actual description
+    if [ "$1" = "$2" ]; then pass "$3"; else fail "$3 (expected '$1', got '$2')"; fi
+}
+
+assert_file_contains() { # file fixed-string description
+    if [ -f "$1" ] && grep -qF -- "$2" "$1"; then
+        pass "$3"
+    else
+        fail "$3 ('$2' not found in $1)"
+    fi
+}
+
+assert_file_absent_or_empty() { # file description
+    if [ ! -s "$1" ]; then pass "$2"; else fail "$2 ($1 exists and is not empty)"; fi
+}
+
+assert_file_exists() { # file description
+    if [ -e "$1" ]; then pass "$2"; else fail "$2 ($1 missing)"; fi
+}
+
+assert_file_nonempty() { # file description
+    if [ -s "$1" ]; then pass "$2"; else fail "$2 ($1 missing or empty)"; fi
+}
+
+# Set up a fresh case directory and export the environment run_include needs.
+# $1 = case name. Sets CASE_DIR, BACKUPS, ATTEMPT, SUCCESS, logs, OUT.
+setup_case() {
+    CASE_DIR="${TMP_ROOT}/$1"
+    BACKUPS="${CASE_DIR}/backups"
+    ATTEMPT="${CASE_DIR}/attempted"
+    SUCCESS="${CASE_DIR}/lastrun"
+    CLIENT_LOG="${CASE_DIR}/client.log"
+    CURL_LOG="${CASE_DIR}/curl.log"
+    MAIL_LOG="${CASE_DIR}/mail.log"
+    OUT="${CASE_DIR}/out.log"
+    mkdir -p "$BACKUPS"
+    export PBS_CLIENT_BACKUPS_DIR="$BACKUPS"
+    export PBS_CLIENT_ATTEMPT_FILE="$ATTEMPT"
+    export PBS_CLIENT_LAST_SUCCESS_FILE="$SUCCESS"
+    export STUB_CLIENT_LOG="$CLIENT_LOG"
+    export STUB_CURL_LOG="$CURL_LOG"
+    export STUB_MAIL_LOG="$MAIL_LOG"
+    export PBS_USER="backup@pbs"
+    export PBS_ENDPOINT="pbs.example.invalid"
+    export PBS_DATASTORE="test-datastore"
+    export PBS_PASSWORD="fake-password"
+    export PBS_DATASTORE_NS=""
+    export PBS_BACKUP_CMD_APPEND_EXTRA_OPTS=""
+    export HEALTHCHECKSHOSTNAME="https://healthchecks.example.invalid"
+    export HEALTHCHECKSUUID="00000000-0000-0000-0000-000000000000"
+    export HEALTHCHECKS_SELF_HOSTED="true"
+    export SMTP_HOST="smtp.example.invalid"
+    export EMAIL_ON_SUCCESS="1"
+    export EMAIL_ON_FAILURE="1"
+    export PRE_HOOK_DIR=""
+    export POST_HOOK_DIR=""
+    export CRON_BACKUP_ONLY="0"
+    export STUB_EXIT="0"
+    export STUB_CURL_FAIL_START="0"
+    export PATH="${STUB_BIN}:/usr/bin:/bin"
+}
+
+run_backup() {
+    bash "$RUN_INCLUDE" > "$OUT" 2>&1
+    echo $?
+}
+
+make_pre_hook() {
+    mkdir -p "${CASE_DIR}/pre.d"
+    cat > "${CASE_DIR}/pre.d/000-hook.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "pre hook ran"
+EOF
+    chmod +x "${CASE_DIR}/pre.d/000-hook.sh"
+    export PRE_HOOK_DIR="${CASE_DIR}/pre.d"
+}
+
+echo "=== hook present, backup fails: failure signalling must still fire ==="
+setup_case hook-fail
+mkdir -p "${BACKUPS}/data1"
+make_pre_hook
+export STUB_EXIT="7"
+rc="$(run_backup)"
+assert_eq "7" "$rc" "exit code is the backup exit code"
+assert_file_contains "$MAIL_LOG" "MAIL:FAILURE" "failure email sent despite hook"
+assert_file_contains "$CURL_LOG" "/start" "healthcheck start ping sent"
+assert_file_contains "$CURL_LOG" "/7" "healthcheck finish ping sent with failure code"
+assert_file_absent_or_empty "$SUCCESS" "last-success marker not updated on failure"
+assert_file_exists "$ATTEMPT" "attempt marker exists so cron still runs"
+
+echo "=== no hook, backup fails ==="
+setup_case nohook-fail
+mkdir -p "${BACKUPS}/data1"
+export STUB_EXIT="7"
+rc="$(run_backup)"
+assert_eq "7" "$rc" "exit code is the backup exit code"
+assert_file_contains "$MAIL_LOG" "MAIL:FAILURE" "failure email sent"
+assert_file_contains "$CURL_LOG" "/7" "healthcheck finish ping sent with failure code"
+assert_file_absent_or_empty "$SUCCESS" "last-success marker not updated on failure"
+lastbackup_out="$(bash "$LASTBACKUP")"
+assert_eq "No successful backup since container start yet." "$lastbackup_out" "lastbackup does not report the failure as a success"
+
+echo "=== backup succeeds, then a later failure leaves the timestamp alone ==="
+setup_case success-then-fail
+mkdir -p "${BACKUPS}/data1"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "success exits 0"
+assert_file_nonempty "$SUCCESS" "last-success marker written on success"
+assert_file_contains "$MAIL_LOG" "MAIL:SUCCESS" "success email sent"
+assert_file_contains "$CURL_LOG" "/0" "healthcheck finish ping sent with 0"
+success_stamp="$(cat "$SUCCESS")"
+lastbackup_out="$(bash "$LASTBACKUP")"
+assert_eq "$success_stamp" "$lastbackup_out" "lastbackup reports the successful backup"
+export STUB_EXIT="7"
+rc="$(run_backup)"
+assert_eq "7" "$rc" "later failure exits non-zero"
+assert_eq "$success_stamp" "$(cat "$SUCCESS")" "last-success timestamp unchanged by later failure"
+
+echo "=== healthcheck start ping failure does not abort the backup ==="
+setup_case hc-start-fail
+mkdir -p "${BACKUPS}/data1"
+export STUB_CURL_FAIL_START="1"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "backup still succeeds"
+assert_file_contains "$CLIENT_LOG" "ARG:backup" "backup client was invoked"
+assert_file_nonempty "$SUCCESS" "last-success marker written"
+assert_file_contains "$OUT" "healthchecks start ping failed" "start ping failure logged as warning"
+
+echo "=== directory name with a space stays a single argument ==="
+setup_case space-dir
+mkdir -p "${BACKUPS}/my data"
+export PBS_DATASTORE_NS="my namespace"
+export PBS_BACKUP_CMD_APPEND_EXTRA_OPTS="--include-dev /some/path"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "backup succeeds"
+# The whole target must arrive as one argv element, spaces included.
+if grep -qF "my_data.pxar:${BACKUPS}/my data/" "$CLIENT_LOG" \
+    && ! grep -qxF "ARG:data/" "$CLIENT_LOG"; then
+    pass "space directory target is a single argument"
+else
+    fail "space directory target is a single argument"
+    cat "$CLIENT_LOG"
+fi
+assert_file_contains "$CLIENT_LOG" "ARG:my namespace" "namespace is a single argument"
+assert_file_contains "$CLIENT_LOG" "ARG:--include-dev" "extra opts are word-split (first)"
+assert_file_contains "$CLIENT_LOG" "ARG:/some/path" "extra opts are word-split (second)"
+
+echo "=== sanitised archive name collision fails before invoking the client ==="
+setup_case collision
+mkdir -p "${BACKUPS}/a.b" "${BACKUPS}/a_b"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+if [ "$rc" -ne 0 ]; then pass "collision exits non-zero"; else fail "collision exits non-zero (got 0)"; fi
+assert_file_absent_or_empty "$CLIENT_LOG" "backup client not invoked on collision"
+assert_file_contains "$OUT" "collision" "collision explained in output"
+assert_file_contains "$MAIL_LOG" "MAIL:FAILURE" "failure email sent on collision"
+assert_file_contains "$CURL_LOG" "/1" "healthcheck finish ping sent on collision"
+assert_file_absent_or_empty "$SUCCESS" "last-success marker not updated on collision"
+
+echo "=== CRON_BACKUP_ONLY=1 skips initial backup, cron run still happens ==="
+setup_case cron-only
+mkdir -p "${BACKUPS}/data1"
+export CRON_BACKUP_ONLY="1"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "skipped initial backup exits 0"
+assert_file_absent_or_empty "$CLIENT_LOG" "client not invoked on skipped initial backup"
+assert_file_exists "$ATTEMPT" "attempt marker created by skipped initial run"
+# Simulate the cron invocation: same environment, marker now exists.
+rc="$(run_backup)"
+assert_eq "0" "$rc" "cron backup exits 0"
+assert_file_contains "$CLIENT_LOG" "ARG:backup" "cron backup invoked the client"
+assert_file_nonempty "$SUCCESS" "cron backup updated last-success marker"
+
+echo "=== backupnow runs despite CRON_BACKUP_ONLY=1 and propagates failure ==="
+setup_case backupnow-fail
+mkdir -p "${BACKUPS}/data1"
+export CRON_BACKUP_ONLY="1"
+export STUB_EXIT="5"
+export PBS_CLIENT_RUN_INCLUDE="$RUN_INCLUDE"
+bash "$BACKUPNOW" > "$OUT" 2>&1
+rc=$?
+assert_eq "5" "$rc" "backupnow exit code is the backup exit code"
+assert_file_contains "$CLIENT_LOG" "ARG:backup" "backupnow invoked the client"
+assert_file_absent_or_empty "$SUCCESS" "failed backupnow does not update last-success marker"
+unset PBS_CLIENT_RUN_INCLUDE
+
+echo
+if [ "$failures" -eq 0 ]; then
+    echo "All backup run tests passed"
+    exit 0
+else
+    echo "${failures} backup run test assertion(s) failed"
+    exit 1
+fi

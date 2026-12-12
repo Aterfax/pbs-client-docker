@@ -10,11 +10,17 @@
 #        docker exec -it container_name bash
 # =============================================================================
 
-# Define a temporary file path used as a marker to record when this script
-# was last executed or started. This helps in state tracking and logging.
-lastrunfile="/tmp/pbs_client_lastrun"
-touch "$lastrunfile"
+# Touch the attempt marker so the backup runs even when the initial
+# backup was skipped with CRON_BACKUP_ONLY=1. This is deliberately not
+# the last-success timestamp: a manual run that fails must not make
+# lastbackup report a success. The override exists for the tests.
+attemptfile="${PBS_CLIENT_ATTEMPT_FILE:-/tmp/pbs_client_backup_attempted}"
+touch "$attemptfile"
 
-# Include the main backup logic from the s6 overlay service configuration.
+# Run the main backup logic from the s6 overlay service configuration.
 # This file contains the actual commands needed to perform data backups.
-/etc/s6-overlay/s6-rc.d/backup/run_include
+# Its exit code becomes this script's exit code. Run via bash rather
+# than its shebang: this helper already runs under with-contenv, so the
+# container environment is already loaded. The override exists for the
+# regression tests.
+bash "${PBS_CLIENT_RUN_INCLUDE:-/etc/s6-overlay/s6-rc.d/backup/run_include}"

@@ -113,7 +113,7 @@ The following environment variables can be configured to customize the behavior 
 | **PBS_PASSWORD**                      | *(empty)*                              | PBS password                       | Optional: Only required if API key is not set.                       |
 | **PBS_FINGERPRINT**                   | *(empty)*                              | SHA1 fingerprint                   | Optional: Required if using a self-signed SSL certificate.           |
 | **PBS_DATASTORE_NS**                  | `test`                                 | Any string                         | Optional: Namespace within datastore.                                |
-| **PBS_BACKUP_CMD_APPEND_EXTRA_OPTS**  | *(empty)*                              | Any valid PBS CLI option           | Optional: Extra options appended to `proxmox-backup-client backup`.  |
+| **PBS_BACKUP_CMD_APPEND_EXTRA_OPTS**  | *(empty)*                              | Any valid PBS CLI option           | Optional: Extra options appended to `proxmox-backup-client backup`. Word-split on spaces; quoting is not honoured, so option values containing spaces cannot be passed this way. |
 | **PBS_RESTORE_CMD_APPEND_EXTRA_OPTS** | *(empty)*                              | Any valid PBS CLI option           | Optional: Extra options appended to `proxmox-backup-client restore`. |
 | **HEALTHCHECKSUUID**                  | `aa7b0de3-2c17-4fce-b051-388a5415e656` | Valid UUID                         | Optional: Healthchecks.io UUID for monitoring.                       |
 | **HEALTHCHECKSHOSTNAME**              | `https://healthchecks.mydomain.com`    | Valid URL                          | Optional: Healthchecks.io host.                                      |
@@ -149,7 +149,9 @@ Various utility scripts are available within the container shell to assist with 
 * **`list-all-backup-files`** - Displays all files across all backups (`.pxar`, `.pcat`, encrypted keys) grouped by timestamp for comprehensive inventory review.
 * **`list-backup-files`** - Shows all files within a single selected backup for focused inspection before restoration.
 * **`lastbackup`** - Shows the timestamp of the last successful backup run to verify schedule execution.
-* **`backupnow`** - Runs an immediate manual backup from inside the container.
+* **`backupnow`** - Runs an immediate manual backup from inside the container. Exits non-zero if the backup fails.
+
+Backup directory names under ``/backups`` are converted to archive names by replacing characters outside ``[a-zA-Z0-9_-]`` with underscores. If two directories would produce the same archive name (for example ``a.b`` and ``a_b``), the backup fails with an error before contacting the PBS server, rather than risking one directory silently overwriting the other in the snapshot. Rename one directory to resolve this. Directory names containing spaces are supported.
 
 ## FAQ
 

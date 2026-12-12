@@ -43,8 +43,21 @@ if [ -n "$(git status --porcelain "$SUBMODULE")" ]; then
     
     git push -u origin "$BRANCH"
     
-    # Create PR using GitHub CLI
-    gh pr create --title "Update $SUBMODULE" --body "Automated update of $SUBMODULE." || echo "PR creation failed."
+    # Create PR using GitHub CLI. Fail loudly: a silently missing PR or
+    # silently missing CI is how untested submodule bumps get merged.
+    gh pr create --title "Update $SUBMODULE" --body "Automated update of $SUBMODULE."
+
+    # PRs created with GITHUB_TOKEN do not trigger pull_request
+    # workflows, so explicitly dispatch the test workflows on the update
+    # branch. These runs appear in the Actions tab rather than as PR
+    # status checks, but they must exist and pass before merging.
+    for workflow in docker-test.yml docker-test-arm64.yml; do
+        echo "Dispatching $workflow on $BRANCH"
+        gh workflow run "$workflow" --ref "$BRANCH" || {
+            echo "Error: failed to dispatch $workflow on $BRANCH."
+            exit 1
+        }
+    done
 else
     echo "No updates required."
 fi

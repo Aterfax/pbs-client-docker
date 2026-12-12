@@ -13,10 +13,12 @@ on:
         type: choice
         options:
           - debian:bookworm-slim
+  # reusable so docker-publish.yml can gate publishing on these checks
+  workflow_call:
 
 jobs:
   build-docker-image-arm64:
-    name: Build Docker image only ARM64
+    name: Build and smoke test Docker image ARM64
     runs-on: ubuntu-24.04
 
     env:
@@ -56,6 +58,15 @@ jobs:
           cp -r proxmox-backup-arm64/packages docker/packages
           docker buildx build \
             --platform linux/arm64 \
+            --load \
             -t aterfax/pbs-client:arm64-test \
             -f docker/Dockerfile.arm64 \
             docker
+
+      # Smoke test: the arm64 client binary must execute under QEMU and
+      # the helper scripts must be present and executable.
+      - name: Smoke test ARM64 client and helpers
+        run: |
+          docker run --rm --platform linux/arm64 --entrypoint proxmox-backup-client aterfax/pbs-client:arm64-test version
+          docker run --rm --platform linux/arm64 --entrypoint /bin/bash aterfax/pbs-client:arm64-test -c \
+            'test -x /usr/local/sbin/backupnow && test -x /usr/local/sbin/lastbackup && test -x /usr/local/sbin/restore-backup'
