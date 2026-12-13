@@ -41,6 +41,40 @@ EOF
 
 chmod +x "${STUB_BIN}/proxmox-backup-client" "${STUB_BIN}/curl" "${STUB_BIN}/send-mail-notification"
 
+# Stubs for the S3 FUSE mount path: mounts are marker files in STUB_STATE.
+cat > "${STUB_BIN}/rclone" <<'EOF'
+#!/bin/bash
+echo "rclone $*" >> "$STUB_RCLONE_LOG"
+case "$1" in
+    lsjson)
+        echo '[{"Path":"a.txt","Size":3,"IsDir":false}]'
+        ;;
+    mount)
+        if [ "${STUB_RCLONE_MOUNT_FAIL:-0}" = "1" ]; then
+            echo "stub mount failure" >&2
+            exit 1
+        fi
+        name="$(basename "$3")"
+        : > "${STUB_STATE}/mounted-${name}"
+        while [ -e "${STUB_STATE}/mounted-${name}" ]; do sleep 0.2; done
+        ;;
+esac
+EOF
+
+cat > "${STUB_BIN}/mountpoint" <<'EOF'
+#!/bin/bash
+path="${@: -1}"
+[ -e "${STUB_STATE}/mounted-$(basename "${path}")" ]
+EOF
+
+cat > "${STUB_BIN}/fusermount3" <<'EOF'
+#!/bin/bash
+path="${@: -1}"
+rm -f "${STUB_STATE}/mounted-$(basename "${path}")"
+EOF
+
+chmod +x "${STUB_BIN}/rclone" "${STUB_BIN}/mountpoint" "${STUB_BIN}/fusermount3"
+
 failures=0
 
 pass() { echo "PASS: $1"; }
@@ -105,6 +139,11 @@ setup_case() {
     export CRON_BACKUP_ONLY="0"
     export STUB_EXIT="0"
     export STUB_CURL_FAIL_START="0"
+    export S3_SOURCES=""
+    export STUB_STATE="${CASE_DIR}/state"
+    export STUB_RCLONE_LOG="${CASE_DIR}/rclone.log"
+    export STUB_RCLONE_MOUNT_FAIL="0"
+    mkdir -p "$STUB_STATE"
     export PATH="${STUB_BIN}:/usr/bin:/bin"
 }
 
@@ -235,6 +274,43 @@ assert_eq "5" "$rc" "backupnow exit code is the backup exit code"
 assert_file_contains "$CLIENT_LOG" "ARG:backup" "backupnow invoked the client"
 assert_file_absent_or_empty "$SUCCESS" "failed backupnow does not update last-success marker"
 unset PBS_CLIENT_RUN_INCLUDE
+
+echo "=== S3 source mounts, is backed up with manifest, then unmounts ==="
+setup_case s3-success
+mkdir -p "${BACKUPS}/data1"
+export S3_SOURCES="photos=remote1:bucket/photos"
+export RCLONE_CONFIG_FILE="${CASE_DIR}/rclone.conf"
+echo "[remote1]" > "$RCLONE_CONFIG_FILE"
+export S3_FUSE_DEVICE="${CASE_DIR}/fuse"
+: > "$S3_FUSE_DEVICE"
+export S3_LOCK_FILE="${CASE_DIR}/s3.lock"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "backup with S3 source succeeds"
+assert_file_contains "$CLIENT_LOG" "backups-s3-photos.pxar:${BACKUPS}/s3-photos/" "S3 mount is a backup target"
+assert_file_contains "$CLIENT_LOG" "s3-photos-manifest.pxar:${BACKUPS}/.s3-manifests/s3-photos-manifest/" "S3 manifest is a backup target"
+assert_file_contains "$CLIENT_LOG" "ARG:--change-detection-mode=metadata" "metadata change detection appended"
+assert_file_contains "$STUB_RCLONE_LOG" "--read-only" "mount is read-only"
+if [ ! -e "${BACKUPS}/s3-photos" ]; then pass "mountpoint removed after backup"; else fail "mountpoint removed after backup"; fi
+assert_file_nonempty "$SUCCESS" "last-success marker written"
+
+echo "=== S3 mount failure aborts backup with failure signalling ==="
+setup_case s3-mount-fail
+mkdir -p "${BACKUPS}/data1"
+export S3_SOURCES="photos=remote1:bucket/photos"
+export RCLONE_CONFIG_FILE="${CASE_DIR}/rclone.conf"
+echo "[remote1]" > "$RCLONE_CONFIG_FILE"
+export S3_FUSE_DEVICE="${CASE_DIR}/fuse"
+: > "$S3_FUSE_DEVICE"
+export S3_LOCK_FILE="${CASE_DIR}/s3.lock"
+export STUB_RCLONE_MOUNT_FAIL="1"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "1" "$rc" "mount failure exits non-zero"
+assert_file_absent_or_empty "$CLIENT_LOG" "backup client not invoked on mount failure"
+assert_file_contains "$MAIL_LOG" "MAIL:FAILURE" "failure email sent on mount failure"
+assert_file_contains "$CURL_LOG" "/1" "healthcheck finish ping sent on mount failure"
+assert_file_absent_or_empty "$SUCCESS" "last-success marker not updated on mount failure"
 
 echo
 if [ "$failures" -eq 0 ]; then
