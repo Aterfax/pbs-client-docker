@@ -208,7 +208,11 @@ s3_write_manifest() {
         return 1
     fi
 
+    # Timeouts matter: against an unreachable endpoint rclone otherwise
+    # retries for a very long time, hanging the backup while holding
+    # the S3 lock (verified end to end).
     local -a cmd=("${S3_RCLONE_BIN}" lsjson -R --fast-list
+                  --contimeout 15s --timeout 60s
                   --config "${RCLONE_CONFIG_FILE}")
     if [ "${mode}" = "metadata" ]; then
         cmd+=(--metadata --hash)
@@ -311,6 +315,7 @@ s3_mount_one() {
         --poll-interval 0
         --uid 0 --gid 0 --umask 022
         --file-perms 0644 --dir-perms 0755
+        --contimeout 15s --timeout 60s
         --log-level INFO)
     if [ "${S3_USE_SERVER_MODTIME:-1}" = "1" ]; then
         cmd+=(--use-server-modtime)
