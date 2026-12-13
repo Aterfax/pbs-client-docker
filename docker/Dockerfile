@@ -7,7 +7,7 @@ FROM ghcr.io/linuxserver/baseimage-debian:bookworm
 LABEL maintainer="Aterfax"
 
 # Get initial required packages
-RUN apt-get update && apt-get install -y wget cron expect nullmailer bsd-mailx ca-certificates
+RUN apt-get update && apt-get install -y wget cron expect nullmailer bsd-mailx ca-certificates fuse3
 
 # Get the Proxmox signing keys and add to trust store
 RUN curl -o /etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg https://enterprise.proxmox.com/debian/proxmox-release-bookworm.gpg && \
@@ -20,6 +20,10 @@ apt-get autoclean -y && \
 apt-get autoremove -y && \
 rm -rf /var/lib/apt/lists/* && \
 rm -rf /var/cache/apt/archives
+
+# rclone for optional S3 FUSE mount sources (see README). Pinned; the
+# multi-arch image resolves to the build platform.
+COPY --from=rclone/rclone:1.71.0 /usr/local/bin/rclone /usr/local/bin/rclone
 
 # This is the mount point to put your volumes / bind mounts.
 RUN mkdir /backups
