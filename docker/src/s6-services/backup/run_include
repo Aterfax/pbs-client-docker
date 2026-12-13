@@ -17,6 +17,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/hooks_include"
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/s3_mount_include"
 
 path_to_filename() {
     local path="$1"
@@ -59,6 +61,23 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
     # Run pre backup user hooks
     [ -n "$PRE_HOOK_DIR" ] && run_hook_dir "$PRE_HOOK_DIR"
 
+    # Mount any configured S3 sources read-only under BACKUPS_DIR so the
+    # discovery below picks them up as normal backup targets. A mount
+    # failure aborts the whole snapshot rather than silently omitting
+    # the S3 archive, but still goes through failure signalling below.
+    S3_MOUNT_ERROR=""
+    if s3_enabled; then
+        if ! s3_acquire_lock; then
+            S3_MOUNT_ERROR="another backup run is in progress"
+        elif ! s3_mount_all; then
+            S3_MOUNT_ERROR="failed to mount S3 sources"
+        else
+            # Safety net so mounts are torn down even if this script
+            # dies before the explicit unmount below.
+            trap 's3_unmount_all' EXIT
+        fi
+    fi
+
     BACKUP_DIRECTORIES=()
     # Iterate over each subdirectory under the backups directory and add
     # its full path to the array
@@ -66,6 +85,13 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
         if [[ -d "$dir" ]]; then
             BACKUP_DIRECTORIES+=("$dir/")
         fi
+    done
+
+    # S3 manifest directories live under a hidden parent so discovery
+    # does not pick them up; add them as targets explicitly so each
+    # manifest lands in the same snapshot as its objects.
+    for dir in "${S3_MANIFEST_DIRS[@]}"; do
+        BACKUP_DIRECTORIES+=("${dir}/")
     done
 
     # Print the contents of the array if this is first run only.
@@ -113,6 +139,21 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
         BACKUPCMD+=("${EXTRA_OPTS[@]}")
     fi
 
+    # With S3 sources mounted, metadata change detection is what stops
+    # unchanged objects being re-downloaded every run. An explicit mode
+    # in the extra options wins over S3_CHANGE_DETECTION_MODE.
+    if s3_enabled; then
+        case "${PBS_BACKUP_CMD_APPEND_EXTRA_OPTS:-}" in
+            *change-detection-mode*)
+                echo "Warning: change detection mode set via PBS_BACKUP_CMD_APPEND_EXTRA_OPTS, S3_CHANGE_DETECTION_MODE ignored."
+                ;;
+            *)
+                s3_opt="$(s3_change_detection_opt)"
+                [ -n "$s3_opt" ] && BACKUPCMD+=("$s3_opt")
+                ;;
+        esac
+    fi
+
     # Source the variables from the setup_check scripting include file.
     # shellcheck source=/dev/null
     source "${SCRIPT_DIR}/../setup_check/run_include"
@@ -139,6 +180,9 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
         echo "Error: backup directory name collision: ${COLLISION}."
         echo "Rename one of the directories so their archive names differ. Backup not attempted."
         BACKUP_EXIT_CODE=1
+    elif [ -n "$S3_MOUNT_ERROR" ]; then
+        echo "Error: ${S3_MOUNT_ERROR}. Backup not attempted."
+        BACKUP_EXIT_CODE=1
     else
         # Run the actual backup command.
         "${BACKUPCMD[@]}" 2>&1
@@ -150,6 +194,17 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
         [ -n "$POST_HOOK_DIR" ] && run_hook_dir "$POST_HOOK_DIR"
     else
         echo "Backup failed, skipping post hooks"
+    fi
+
+    # Unmount S3 sources now the backup and post hooks are done. If
+    # unmount fails after a successful backup the snapshot is valid but
+    # the mount is wedged; report failure so the operator notices.
+    if s3_enabled && [ -z "$S3_MOUNT_ERROR" ]; then
+        if ! s3_unmount_all; then
+            echo "Error: failed to unmount S3 sources."
+            [ "${BACKUP_EXIT_CODE}" -eq 0 ] && BACKUP_EXIT_CODE=1
+        fi
+        trap - EXIT
     fi
 
     # Only a successful backup updates the last-success timestamp.

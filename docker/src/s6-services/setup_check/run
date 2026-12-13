@@ -21,3 +21,11 @@ handle_error() {
 trap handle_error ERR
 
 source /etc/s6-overlay/s6-rc.d/setup_check/run_include
+
+# Fail container start on invalid S3 configuration rather than waiting
+# for the first backup run to discover it.
+source /etc/s6-overlay/s6-rc.d/backup/s3_mount_include
+if s3_enabled && ! s3_validate_config; then
+    echo "Error: invalid S3 configuration, see above."
+    exit 1
+fi

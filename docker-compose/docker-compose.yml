@@ -26,3 +26,16 @@ services:
       #- ./hooks/pre.d:/hooks/pre.d:ro
       #- ./hooks/post.d:/hooks/post.d:ro
 
+      # Optional S3 sources (see README "S3 sources"): mount an rclone
+      # config with read-only credentials, and uncomment the FUSE
+      # permissions below. Minimum measured: /dev/fuse device + SYS_ADMIN,
+      # plus, on AppArmor hosts, the apparmor-pbs-fuse-min profile
+      # installed on the host (apparmor:unconfined is not sufficient on
+      # Ubuntu, the fusermount3 profile restricts mountpoints).
+      #- ./rclone.conf:/run/secrets/rclone.conf:ro
+    #devices:
+    #  - /dev/fuse
+    #cap_add:
+    #  - SYS_ADMIN
+    #security_opt:
+    #  - apparmor=pbs-fuse-min

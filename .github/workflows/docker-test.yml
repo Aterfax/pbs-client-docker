@@ -38,6 +38,9 @@ jobs:
       - name: Test setup check secret sources.
         run: bash docker/src/tests/test-setup-check.sh
 
+      - name: Test S3 FUSE mount include.
+        run: bash docker/src/tests/test-s3-mount.sh
+
       - name: Force permissions fix.
         run: sudo apt-get update && sudo apt-get install dos2unix -y && cd docker && bash dos2unix.sh
 
@@ -64,7 +67,7 @@ jobs:
         run: |
           docker run --rm --entrypoint proxmox-backup-client pbs-client:test version
           docker run --rm --entrypoint /bin/bash pbs-client:test -c \
-            'test -x /usr/local/sbin/backupnow && test -x /usr/local/sbin/lastbackup && test -x /usr/local/sbin/restore-backup'
+            'test -x /usr/local/sbin/backupnow && test -x /usr/local/sbin/lastbackup && test -x /usr/local/sbin/restore-backup && rclone version && command -v fusermount3'
 
       # Smoke test: the container must boot its s6 services and start
       # cron with a fake configuration. UNENCRYPTED and CRON_BACKUP_ONLY

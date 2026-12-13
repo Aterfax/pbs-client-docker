@@ -1,0 +1,448 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+# S3 sources as read-only rclone FUSE mounts.
+#
+# Sourced by the backup run_include. Mounts each configured S3 source at
+# ${BACKUPS_DIR}/s3-<name> for the duration of one backup run, so the
+# existing directory discovery picks it up as a normal .pxar target, then
+# unmounts. Nothing is staged on local disk.
+#
+# Configuration (environment):
+#   S3_SOURCES            Comma-separated name=remote:bucket[/prefix] list,
+#                         e.g. S3_SOURCES=photos=wasabi:mybucket/photos,docs=minio:docs
+#                         Names must match [a-zA-Z0-9_-]+ and become the
+#                         mountpoint s3-<name> under BACKUPS_DIR. Bucket or
+#                         prefix containing a comma or space is not supported.
+#   RCLONE_CONFIG_FILE    Readable rclone config defining the remotes above
+#                         (endpoint, region, path-style, credentials).
+#                         Required when S3_SOURCES is set.
+#   S3_MANIFEST_MODE      off | basic (default) | metadata
+#                         basic:    rclone lsjson -R --no-modtime
+#                                   --no-mimetype (path, size, tier; listing
+#                                   requests only, no per-object HEAD)
+#                         metadata: --metadata --hash (a HEAD request per
+#                                   object; captures content-type, user
+#                                   metadata, tier, MD5 where available).
+#                                   Plain lsjson without the --no-* flags
+#                                   also HEADs every object, so basic mode
+#                                   is deliberately the cheap one.
+#                         Note: off also disables key-conflict detection,
+#                         which reads the manifest listing.
+#                         The manifest is written to a per-source directory
+#                         the caller adds to the backup targets, so it lands
+#                         in the same snapshot as the objects.
+#   S3_MANIFEST_DIR       Parent for manifest directories.
+#                         Default: ${BACKUPS_DIR}/.s3-manifests (hidden from
+#                         the /backups/* discovery glob).
+#   S3_MOUNT_TIMEOUT      Seconds to wait for each mount to become ready.
+#                         Default 60.
+#   S3_USE_SERVER_MODTIME 1 (default) passes --use-server-modtime so file
+#                         mtimes are the S3 LastModified time from listings,
+#                         with no per-object HEAD. 0 uses rclone's stored
+#                         X-Amz-Meta-Mtime where present (HEAD per object).
+#   S3_MOUNT_EXTRA_OPTS   Extra rclone mount options, word-split on spaces;
+#                         quoting is not honoured, matching
+#                         PBS_BACKUP_CMD_APPEND_EXTRA_OPTS.
+#   S3_ALLOW_KEY_CONFLICTS
+#                         1 to downgrade key-conflict detection (below) to
+#                         a warning. Default: abort the backup.
+#   S3_CHANGE_DETECTION_MODE
+#                         metadata (default) | data | legacy. Only used by
+#                         s3_change_detection_opt; see integration notes.
+#
+# Test overrides (not for production):
+#   PBS_CLIENT_BACKUPS_DIR  already honoured by run_include
+#   S3_RCLONE_BIN, S3_FUSERMOUNT_BIN, S3_MOUNTPOINT_BIN, S3_FUSE_DEVICE
+#
+# Failure contract: s3_mount_all returns non-zero if any source cannot be
+# mounted or its manifest cannot be written, after unmounting anything it
+# already mounted. The caller must then skip the backup and signal failure;
+# backing up an empty or stale mountpoint would look like a successful
+# backup of an empty bucket.
+
+S3_RCLONE_BIN="${S3_RCLONE_BIN:-rclone}"
+S3_FUSERMOUNT_BIN="${S3_FUSERMOUNT_BIN:-fusermount3}"
+S3_MOUNTPOINT_BIN="${S3_MOUNTPOINT_BIN:-mountpoint}"
+S3_FUSE_DEVICE="${S3_FUSE_DEVICE:-/dev/fuse}"
+
+# Populated by s3_mount_all. Parallel arrays, same index per source.
+# Guarded so re-sourcing this file does not wipe live mount state.
+declare -p S3_MOUNT_NAMES >/dev/null 2>&1 || S3_MOUNT_NAMES=()
+declare -p S3_MOUNT_POINTS >/dev/null 2>&1 || S3_MOUNT_POINTS=()
+declare -p S3_MOUNT_PIDS >/dev/null 2>&1 || S3_MOUNT_PIDS=()
+declare -p S3_MANIFEST_DIRS >/dev/null 2>&1 || S3_MANIFEST_DIRS=()
+S3_LAST_MANIFEST_DIR="${S3_LAST_MANIFEST_DIR:-}"
+
+s3_log() {
+    echo "[s3-mount] $*"
+}
+
+# True if S3 sources are configured at all.
+s3_enabled() {
+    [ -n "${S3_SOURCES:-}" ]
+}
+
+# Validate configuration without mounting anything. Returns non-zero and
+# logs the reason on the first problem found.
+s3_validate_config() {
+    if ! s3_enabled; then
+        return 0
+    fi
+
+    if [ -z "${RCLONE_CONFIG_FILE:-}" ]; then
+        s3_log "Error: S3_SOURCES is set but RCLONE_CONFIG_FILE is not."
+        return 1
+    fi
+    if [ ! -r "${RCLONE_CONFIG_FILE}" ]; then
+        s3_log "Error: RCLONE_CONFIG_FILE '${RCLONE_CONFIG_FILE}' is not readable."
+        return 1
+    fi
+    if ! command -v "${S3_RCLONE_BIN}" >/dev/null 2>&1; then
+        s3_log "Error: rclone binary '${S3_RCLONE_BIN}' not found."
+        return 1
+    fi
+    if ! command -v "${S3_FUSERMOUNT_BIN}" >/dev/null 2>&1; then
+        # fusermount (FUSE 2) is an acceptable fallback.
+        if command -v fusermount >/dev/null 2>&1; then
+            S3_FUSERMOUNT_BIN=fusermount
+        else
+            s3_log "Error: neither fusermount3 nor fusermount found; install the fuse3 package."
+            return 1
+        fi
+    fi
+    if [ ! -e "${S3_FUSE_DEVICE}" ]; then
+        s3_log "Error: ${S3_FUSE_DEVICE} does not exist. Add 'devices: [/dev/fuse]' and 'cap_add: [SYS_ADMIN]' to the container (see compose example)."
+        return 1
+    fi
+
+    case "${S3_MANIFEST_MODE:-basic}" in
+        off|basic|metadata) ;;
+        *)
+            s3_log "Error: S3_MANIFEST_MODE must be off, basic or metadata, got '${S3_MANIFEST_MODE}'."
+            return 1
+            ;;
+    esac
+    case "${S3_CHANGE_DETECTION_MODE:-metadata}" in
+        metadata|data|legacy) ;;
+        *)
+            s3_log "Error: S3_CHANGE_DETECTION_MODE must be metadata, data or legacy, got '${S3_CHANGE_DETECTION_MODE}'."
+            return 1
+            ;;
+    esac
+    if [ -n "${S3_MOUNT_TIMEOUT:-}" ] && ! [[ "${S3_MOUNT_TIMEOUT}" =~ ^[0-9]+$ ]]; then
+        s3_log "Error: S3_MOUNT_TIMEOUT must be a whole number of seconds."
+        return 1
+    fi
+
+    # Parse and validate the source list, including duplicate names.
+    local entry name remote
+    local -A seen=()
+    local -a entries=()
+    IFS=',' read -ra entries <<< "${S3_SOURCES}"
+    for entry in "${entries[@]}"; do
+        name="${entry%%=*}"
+        remote="${entry#*=}"
+        if [ "${name}" = "${entry}" ] || [ -z "${remote}" ]; then
+            s3_log "Error: S3_SOURCES entry '${entry}' is not in name=remote:bucket[/prefix] form."
+            return 1
+        fi
+        if ! [[ "${name}" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            s3_log "Error: S3 source name '${name}' must match [a-zA-Z0-9_-]+."
+            return 1
+        fi
+        if [ -n "${seen[${name}]:-}" ]; then
+            s3_log "Error: duplicate S3 source name '${name}'."
+            return 1
+        fi
+        seen["${name}"]=1
+        case "${remote}" in
+            *:*)
+                ;;
+            *)
+                s3_log "Error: S3 source '${name}' remote '${remote}' has no remote name (expected remote:bucket[/prefix])."
+                return 1
+                ;;
+        esac
+        case "${remote}" in
+            *[[:space:]]*)
+                s3_log "Error: S3 source '${name}' remote contains whitespace, which is not supported."
+                return 1
+                ;;
+        esac
+    done
+    return 0
+}
+
+# Echo the proxmox-backup-client option for the configured change
+# detection mode, or nothing for legacy (the client default). The caller
+# appends this to the backup command when S3 sources are enabled, unless
+# the user already set a mode via PBS_BACKUP_CMD_APPEND_EXTRA_OPTS.
+#
+# metadata mode is what makes FUSE viable for large buckets: unchanged
+# files are not re-read, so unchanged objects are not re-downloaded. It
+# trusts size plus mtime (and mode/owner, which the mount fixes), so a
+# same-size overwrite inside the endpoint's mtime granularity can be
+# missed. data mode re-reads everything but keeps the split archive
+# format; legacy re-reads everything in the classic pxar format.
+s3_change_detection_opt() {
+    case "${S3_CHANGE_DETECTION_MODE:-metadata}" in
+        metadata) echo "--change-detection-mode=metadata" ;;
+        data)     echo "--change-detection-mode=data" ;;
+        legacy)   echo "" ;;
+    esac
+}
+
+# Write the manifest for one source. $1 = name, $2 = remote spec.
+# Sets S3_LAST_MANIFEST_DIR to the directory to add to backup targets,
+# or empty when manifests are off.
+s3_write_manifest() {
+    local name="$1" remote="$2"
+    S3_LAST_MANIFEST_DIR=""
+    local mode="${S3_MANIFEST_MODE:-basic}"
+    [ "${mode}" = "off" ] && return 0
+
+    local parent="${S3_MANIFEST_DIR:-${BACKUPS_DIR:-/backups}/.s3-manifests}"
+    local dir="${parent}/s3-${name}-manifest"
+    if ! mkdir -p "${dir}"; then
+        s3_log "Error: cannot create manifest directory '${dir}'."
+        return 1
+    fi
+
+    # Timeouts matter: against an unreachable endpoint rclone otherwise
+    # retries for a very long time, hanging the backup while holding
+    # the S3 lock (verified end to end).
+    local -a cmd=("${S3_RCLONE_BIN}" lsjson -R --fast-list
+                  --contimeout 15s --timeout 60s
+                  --config "${RCLONE_CONFIG_FILE}")
+    if [ "${mode}" = "metadata" ]; then
+        cmd+=(--metadata --hash)
+    else
+        cmd+=(--no-modtime --no-mimetype)
+    fi
+    cmd+=("${remote}")
+
+    # Write via temp files so a failed listing never leaves a truncated
+    # manifest that looks complete. The header records what was listed;
+    # credentials are never included.
+    local tmp="${dir}/.manifest.json.tmp"
+    if ! "${cmd[@]}" > "${tmp}" 2>"${dir}/.manifest.err"; then
+        s3_log "Error: manifest listing for S3 source '${name}' (${remote}) failed:"
+        sed 's/^/[s3-mount]   /' "${dir}/.manifest.err" 2>/dev/null
+        rm -f "${tmp}" "${dir}/.manifest.err"
+        return 1
+    fi
+    rm -f "${dir}/.manifest.err"
+    mv "${tmp}" "${dir}/manifest.json"
+    {
+        echo "source=${name}"
+        echo "remote=${remote}"
+        echo "listed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "mode=${mode}"
+    } > "${dir}/manifest.txt"
+    S3_LAST_MANIFEST_DIR="${dir}"
+    s3_check_key_conflicts "${name}" "${dir}/manifest.json"
+}
+
+# The FUSE mount silently drops objects whose key is also a prefix of
+# another key: with objects "a" and "a/b", the mount shows file "a" and
+# "a/b" is unreachable, with no warning. The listing shows both, so check
+# the manifest for any object path that is a proper prefix of another
+# object path, and abort rather than back up a subset. Also flag "//"
+# in keys, which rclone normalises and can make unreachable.
+# $1 = source name, $2 = manifest.json path.
+s3_check_key_conflicts() {
+    local name="$1" manifest="$2"
+    if ! command -v jq >/dev/null 2>&1; then
+        s3_log "Warning: jq not found, skipping key-conflict check for S3 source '${name}'."
+        return 0
+    fi
+    local conflicts
+    conflicts="$(jq -r '
+        [ .[] | select(.IsDir | not) | .Path ] as $paths
+        | [ $paths[] as $p
+            | select(any($paths[]; startswith($p + "/")))
+            | $p ]
+        + [ $paths[] | select(contains("//")) ]
+        | unique | .[]' "${manifest}" 2>/dev/null)"
+    if [ -z "${conflicts}" ]; then
+        return 0
+    fi
+    local msg="S3 source '${name}' has keys the FUSE mount cannot represent (file/prefix conflict or '//' in key); those objects would be silently missing from the backup:"
+    if [ "${S3_ALLOW_KEY_CONFLICTS:-0}" = "1" ]; then
+        s3_log "Warning: ${msg}"
+        echo "${conflicts}" | sed 's/^/[s3-mount]   /'
+        s3_log "Warning: continuing because S3_ALLOW_KEY_CONFLICTS=1."
+        return 0
+    fi
+    s3_log "Error: ${msg}"
+    echo "${conflicts}" | sed 's/^/[s3-mount]   /'
+    s3_log "Error: rename the conflicting keys, narrow the prefix, or set S3_ALLOW_KEY_CONFLICTS=1 to back up the representable subset."
+    return 1
+}
+
+# Mount one source. $1 = name, $2 = remote spec.
+s3_mount_one() {
+    local name="$1" remote="$2"
+    local mountpoint="${BACKUPS_DIR:-/backups}/s3-${name}"
+
+    # A mount left behind by a crashed run would present a stale listing
+    # (and a dead FUSE mount errors on every access). Clear it.
+    if "${S3_MOUNTPOINT_BIN}" -q "${mountpoint}" 2>/dev/null; then
+        s3_log "Warning: ${mountpoint} is already mounted, assuming a stale mount from a previous run and unmounting it."
+        "${S3_FUSERMOUNT_BIN}" -uz "${mountpoint}" 2>/dev/null || true
+        sleep 1
+        if "${S3_MOUNTPOINT_BIN}" -q "${mountpoint}" 2>/dev/null; then
+            s3_log "Error: could not clear stale mount at ${mountpoint}."
+            return 1
+        fi
+    fi
+
+    if [ -e "${mountpoint}" ] && [ ! -d "${mountpoint}" ]; then
+        s3_log "Error: mountpoint ${mountpoint} exists and is not a directory."
+        return 1
+    fi
+    mkdir -p "${mountpoint}" || return 1
+    if [ -n "$(ls -A "${mountpoint}" 2>/dev/null)" ]; then
+        s3_log "Error: mountpoint ${mountpoint} is not empty. Refusing to mount over existing files; rename the conflicting /backups directory."
+        return 1
+    fi
+
+    local -a cmd=("${S3_RCLONE_BIN}" mount "${remote}" "${mountpoint}"
+        --config "${RCLONE_CONFIG_FILE}"
+        --read-only
+        --vfs-cache-mode off
+        --dir-cache-time 87600h
+        --poll-interval 0
+        --uid 0 --gid 0 --umask 022
+        --file-perms 0644 --dir-perms 0755
+        --contimeout 15s --timeout 60s
+        --log-level INFO)
+    if [ "${S3_USE_SERVER_MODTIME:-1}" = "1" ]; then
+        cmd+=(--use-server-modtime)
+    fi
+    if [ -n "${S3_MOUNT_EXTRA_OPTS:-}" ]; then
+        local -a extra=()
+        read -ra extra <<< "${S3_MOUNT_EXTRA_OPTS}"
+        cmd+=("${extra[@]}")
+    fi
+
+    s3_log "Mounting S3 source '${name}' (${remote}) at ${mountpoint}."
+    # Run in the background and keep the PID: logs go to the container log
+    # with the backup output, and unmount can wait for a clean exit.
+    # Process substitution keeps $! as rclone itself, not a pipeline tail.
+    "${cmd[@]}" > >(sed "s|^|[s3-mount:${name}] |") 2>&1 &
+    local pid=$!
+
+    local timeout="${S3_MOUNT_TIMEOUT:-60}"
+    local waited=0
+    while [ "${waited}" -lt $((timeout * 5)) ]; do
+        if "${S3_MOUNTPOINT_BIN}" -q "${mountpoint}" 2>/dev/null \
+           && timeout 5 ls "${mountpoint}" >/dev/null 2>&1; then
+            S3_MOUNT_NAMES+=("${name}")
+            S3_MOUNT_POINTS+=("${mountpoint}")
+            S3_MOUNT_PIDS+=("${pid}")
+            s3_log "S3 source '${name}' mounted."
+            return 0
+        fi
+        if ! kill -0 "${pid}" 2>/dev/null; then
+            s3_log "Error: rclone mount for S3 source '${name}' exited before the mount became ready (see log above)."
+            return 1
+        fi
+        sleep 0.2
+        waited=$((waited + 1))
+    done
+
+    s3_log "Error: timed out after ${timeout}s waiting for S3 source '${name}' to mount at ${mountpoint}."
+    "${S3_FUSERMOUNT_BIN}" -uz "${mountpoint}" 2>/dev/null || true
+    kill "${pid}" 2>/dev/null || true
+    return 1
+}
+
+# Take an exclusive lock for the whole backup run. Cron and a manual
+# backupnow must not mount the same source twice or unmount each other's
+# mounts. The lock is held on an open file descriptor in the calling
+# shell and released when it exits. Returns non-zero if another run
+# already holds it. Only needed when S3 sources are enabled; the
+# existing local-directory backup has no locking and is unchanged.
+s3_acquire_lock() {
+    s3_enabled || return 0
+    local lockfile="${S3_LOCK_FILE:-/tmp/pbs-client-s3.lock}"
+    exec 9>"${lockfile}" || {
+        s3_log "Error: cannot open lock file ${lockfile}."
+        return 1
+    }
+    if ! flock -n 9; then
+        s3_log "Error: another backup run holds ${lockfile}; not starting a second S3 mount."
+        return 1
+    fi
+    return 0
+}
+
+# Mount every configured source and write manifests. On any failure,
+# unmount whatever succeeded and return non-zero.
+s3_mount_all() {
+    S3_MOUNT_NAMES=()
+    S3_MOUNT_POINTS=()
+    S3_MOUNT_PIDS=()
+    S3_MANIFEST_DIRS=()
+    s3_enabled || return 0
+    s3_validate_config || return 1
+
+    local entry name remote
+    local -a entries=()
+    IFS=',' read -ra entries <<< "${S3_SOURCES}"
+    for entry in "${entries[@]}"; do
+        name="${entry%%=*}"
+        remote="${entry#*=}"
+        if ! s3_write_manifest "${name}" "${remote}"; then
+            s3_unmount_all
+            return 1
+        fi
+        [ -n "${S3_LAST_MANIFEST_DIR}" ] && S3_MANIFEST_DIRS+=("${S3_LAST_MANIFEST_DIR}")
+        if ! s3_mount_one "${name}" "${remote}"; then
+            s3_unmount_all
+            return 1
+        fi
+    done
+    return 0
+}
+
+# Unmount everything s3_mount_all mounted, in reverse order. Lazy
+# unmount is the fallback so a wedged mount cannot block the next run.
+# Returns non-zero if a mountpoint is still mounted afterwards.
+s3_unmount_all() {
+    local rc=0 i
+    for (( i=${#S3_MOUNT_POINTS[@]}-1; i>=0; i-- )); do
+        local mountpoint="${S3_MOUNT_POINTS[i]}"
+        local pid="${S3_MOUNT_PIDS[i]:-}"
+        if "${S3_MOUNTPOINT_BIN}" -q "${mountpoint}" 2>/dev/null; then
+            s3_log "Unmounting ${mountpoint}."
+            if ! "${S3_FUSERMOUNT_BIN}" -u "${mountpoint}" 2>/dev/null; then
+                s3_log "Warning: clean unmount of ${mountpoint} failed, trying lazy unmount."
+                "${S3_FUSERMOUNT_BIN}" -uz "${mountpoint}" 2>/dev/null || true
+            fi
+        fi
+        # Give rclone a moment to exit cleanly, then stop it.
+        if [ -n "${pid}" ]; then
+            local waited=0
+            while kill -0 "${pid}" 2>/dev/null && [ "${waited}" -lt 50 ]; do
+                sleep 0.2
+                waited=$((waited + 1))
+            done
+            kill "${pid}" 2>/dev/null || true
+        fi
+        if "${S3_MOUNTPOINT_BIN}" -q "${mountpoint}" 2>/dev/null; then
+            s3_log "Error: ${mountpoint} is still mounted after unmount attempts."
+            rc=1
+        else
+            # Remove the empty mountpoint so a later run without this
+            # source does not back up an empty directory. rmdir only
+            # succeeds when empty, so a bind mount or real files are safe.
+            rmdir "${mountpoint}" 2>/dev/null || true
+        fi
+    done
+    S3_MOUNT_NAMES=()
+    S3_MOUNT_POINTS=()
+    S3_MOUNT_PIDS=()
+    return "${rc}"
+}
