@@ -66,11 +66,12 @@ S3_MOUNTPOINT_BIN="${S3_MOUNTPOINT_BIN:-mountpoint}"
 S3_FUSE_DEVICE="${S3_FUSE_DEVICE:-/dev/fuse}"
 
 # Populated by s3_mount_all. Parallel arrays, same index per source.
-S3_MOUNT_NAMES=()
-S3_MOUNT_POINTS=()
-S3_MOUNT_PIDS=()
-S3_MANIFEST_DIRS=()
-S3_LAST_MANIFEST_DIR=""
+# Guarded so re-sourcing this file does not wipe live mount state.
+declare -p S3_MOUNT_NAMES >/dev/null 2>&1 || S3_MOUNT_NAMES=()
+declare -p S3_MOUNT_POINTS >/dev/null 2>&1 || S3_MOUNT_POINTS=()
+declare -p S3_MOUNT_PIDS >/dev/null 2>&1 || S3_MOUNT_PIDS=()
+declare -p S3_MANIFEST_DIRS >/dev/null 2>&1 || S3_MANIFEST_DIRS=()
+S3_LAST_MANIFEST_DIR="${S3_LAST_MANIFEST_DIR:-}"
 
 s3_log() {
     echo "[s3-mount] $*"
