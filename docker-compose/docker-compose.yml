@@ -29,12 +29,13 @@ services:
       # Optional S3 sources (see README "S3 sources"): mount an rclone
       # config with read-only credentials, and uncomment the FUSE
       # permissions below. Minimum measured: /dev/fuse device + SYS_ADMIN,
-      # plus AppArmor relief on AppArmor hosts only (unconfined, or the
-      # narrower apparmor-pbs-fuse-min profile installed on the host).
+      # plus, on AppArmor hosts, the apparmor-pbs-fuse-min profile
+      # installed on the host (apparmor:unconfined is not sufficient on
+      # Ubuntu, the fusermount3 profile restricts mountpoints).
       #- ./rclone.conf:/run/secrets/rclone.conf:ro
     #devices:
     #  - /dev/fuse
     #cap_add:
     #  - SYS_ADMIN
     #security_opt:
-    #  - apparmor:unconfined
+    #  - apparmor=pbs-fuse-min

@@ -145,15 +145,16 @@ devices:
   - /dev/fuse
 cap_add:
   - SYS_ADMIN
-# AppArmor hosts only: Docker's default profile denies the mount.
-# Either apparmor:unconfined, or the narrower profile in
-# docker-compose/apparmor-pbs-fuse-min installed on the host, which
-# allows only fuse.rclone mounts under /backups/s3-*/.
+# AppArmor hosts only: install docker-compose/apparmor-pbs-fuse-min
+# on the host (see that file), which allows only fuse.rclone mounts
+# under /backups/s3-*/. apparmor:unconfined is not sufficient on
+# Ubuntu: the host fusermount3 profile still restricts mountpoints
+# to paths such as /tmp and home directories, denying /backups.
 security_opt:
-  - apparmor:unconfined
+  - apparmor=pbs-fuse-min
 ```
 
-SELinux hosts need nothing extra. Note `SYS_ADMIN` with `apparmor:unconfined` genuinely allows mounting anything; the custom profile is the narrow option where AppArmor exists.
+SELinux hosts need nothing extra.
 
 Behaviour worth knowing:
 
@@ -163,7 +164,7 @@ Behaviour worth knowing:
 * **Consistency.** Listing-time, not transactional: objects changed or deleted mid-run may error or be captured torn, as with a live filesystem. Current objects only; bucket version history is not backed up, PBS snapshots provide the history.
 * **Restore** is manual for now: extract the archive with `restore-backup`, then `rclone sync` the extracted tree back to the bucket with separate write credentials, dry-run first.
 
-This feature is experimental: the mount lifecycle is stub-tested and smoke-tested against a local S3 endpoint, but end-to-end backup and restore against a real PBS server and bucket have not been verified yet.
+This feature is experimental. It has been tested end to end against a real PBS server with a local S3 endpoint: backup, unchanged re-run reusing all object data via metadata change detection, and restore with matching checksums. It has not been tested against a production S3 provider.
 
 ### Common post installation configuration actions
 
