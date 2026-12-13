@@ -41,6 +41,7 @@ For more in depth instructions, see: [Using-the-DockerHub-provided-image](#Using
 * **Customizable Backup Options** - Append extra PBS CLI options via `PBS_BACKUP_CMD_APPEND_EXTRA_OPTS` and restore options via `PBS_RESTORE_CMD_APPEND_EXTRA_OPTS`.
 * **Healthchecks.io Integration** - Optional monitoring via self-hosted or central Healthchecks.io.
 * **Email Notifications** - Optional success/failure notifications via SMTP configuration.
+* **S3 Sources (experimental)** - Back up S3 buckets/prefixes mounted read-only via rclone FUSE for the duration of each run. See [S3 sources](#s3-sources-experimental).
 * **Bash based ``pre.d`` and ``post.d`` user hooks** - Optional user supplied bash scripts can run before or after backup.
 * **Timezone Configurable** - Set container timezone with `TZ`.
 * **S6-based Supervision** - Long-running container managed with s6, optional mail service, and clean logging.
@@ -110,6 +111,60 @@ Nothing changes unless you opt out. To opt out, on a fresh or an existing instal
 
 If exactly one of ``master-private.pem`` and ``master-public.pem`` exists, key setup fails with an error rather than guessing, except in ``off`` mode where a lone public key is renamed aside as above. Any other ``PBS_MASTER_KEY`` value also fails startup key setup without generating anything.
 
+### S3 sources (experimental)
+
+S3 buckets or prefixes can be backed up by mounting them read-only with [rclone](https://rclone.org/s3/) for the duration of each backup run. Nothing is staged on local disk, which suits buckets larger than the available storage. Each source becomes a normal `.pxar` archive in the same snapshot as any `/backups` directories, plus a manifest archive recording the object listing.
+
+Configuration is a mounted rclone config (endpoint, region, path-style and credentials live there, so several endpoints need no extra variables) plus a source list:
+
+```ini
+# rclone.conf, mounted read-only at /run/secrets/rclone.conf
+# Use a read-only access key: list and get only, no put/delete.
+[myremote]
+type = s3
+provider = Other
+env_auth = false
+access_key_id = REPLACE_ME
+secret_access_key = REPLACE_ME
+endpoint = https://s3.example.com
+region = us-east-1
+force_path_style = true
+```
+
+```bash
+S3_SOURCES=photos=myremote:mybucket/photos,docs=myremote:docs
+RCLONE_CONFIG_FILE=/run/secrets/rclone.conf
+```
+
+Each source mounts at `/backups/s3-<name>` during the run and is unmounted afterwards. Any mount or manifest failure aborts the backup through the normal email/healthcheck failure signalling, rather than backing up an empty mountpoint as if the bucket were empty.
+
+The container needs extra permissions for FUSE, measured as the minimum on AppArmor and SELinux hosts:
+
+```yaml
+devices:
+  - /dev/fuse
+cap_add:
+  - SYS_ADMIN
+# AppArmor hosts only: Docker's default profile denies the mount.
+# Either apparmor:unconfined, or the narrower profile in
+# docker-compose/apparmor-pbs-fuse-min installed on the host, which
+# allows only fuse.rclone mounts under /backups/s3-*/.
+security_opt:
+  - apparmor:unconfined
+```
+
+SELinux hosts need nothing extra. Note `SYS_ADMIN` with `apparmor:unconfined` genuinely allows mounting anything; the custom profile is the narrow option where AppArmor exists.
+
+Behaviour worth knowing:
+
+* **Change detection.** `--change-detection-mode=metadata` is appended by default when S3 sources are enabled, so unchanged objects are not re-downloaded every run. It trusts size plus modification time, so a same-size overwrite within the endpoint's mtime granularity (typically one second) can be missed. `S3_CHANGE_DETECTION_MODE=data|legacy` re-reads everything. The mode applies to every archive in the snapshot, including local directories, and switches them to split mpxar/ppxar format. An explicit mode in `PBS_BACKUP_CMD_APPEND_EXTRA_OPTS` wins.
+* **Manifest.** `S3_MANIFEST_MODE=basic` (default) records path, size and tier from the listing; `metadata` additionally HEADs every object to capture content-type, user metadata and MD5 where available; `off` disables it. Object tags and ACLs are not captured either way.
+* **Key conflicts.** A key that is both a file and a prefix (`a` and `a/b`) is silently dropped by the FUSE mount, so the manifest listing is checked for this and for `//` in keys, and the backup aborts rather than backing up a subset. `S3_ALLOW_KEY_CONFLICTS=1` downgrades this to a warning. Empty-prefix marker objects are invisible and do not survive a round trip. Manifest mode `off` also disables the conflict check.
+* **Consistency.** Listing-time, not transactional: objects changed or deleted mid-run may error or be captured torn, as with a live filesystem. Current objects only; bucket version history is not backed up, PBS snapshots provide the history.
+* **Restore** is manual for now: extract the archive with `restore-backup`, then `rclone sync` the extracted tree back to the bucket with separate write credentials, dry-run first.
+
+This feature is experimental: the mount lifecycle is stub-tested and smoke-tested against a local S3 endpoint, but end-to-end backup and restore against a real PBS server and bucket have not been verified yet.
+
 ### Common post installation configuration actions
 
 To be filled in.
@@ -156,6 +211,12 @@ The following environment variables can be configured to customize the behavior 
 | **PRE_HOOK_DIR**                      | `/hooks/pre.d`                         | Any non-empty string (folder path) | Optional: Directory containing bash script pre-backup hooks to run.  |
 | **POST_HOOK_DIR**                     | `/hooks/post.d`                        | Any non-empty string (folder path) | Optional: Directory containing bash script post-backup hooks to run. |
 | **HOOK_TIMEOUT**                      | `300`                                  | Any valid whole number             | Optional: The maximum time in seconds all hooks are allowed to take. |
+| **S3_SOURCES**                        | *(unset)*                              | `name=remote:bucket[/prefix]`, comma-separated | Optional, experimental: S3 sources to mount read-only during backups. See [S3 sources](#s3-sources-experimental). |
+| **RCLONE_CONFIG_FILE**                | *(unset)*                              | Path to a readable file            | Required with S3_SOURCES: rclone config defining the remotes, with read-only credentials. |
+| **S3_MANIFEST_MODE**                  | `basic`                                | `off`, `basic` or `metadata`       | Optional: Object listing manifest stored in the snapshot. `off` also disables key-conflict detection. |
+| **S3_CHANGE_DETECTION_MODE**          | `metadata`                             | `metadata`, `data` or `legacy`     | Optional: PBS change detection mode appended when S3 sources are enabled. |
+| **S3_MOUNT_TIMEOUT**                  | `60`                                   | Any valid whole number             | Optional: Seconds to wait for each S3 mount to become ready. |
+| **S3_ALLOW_KEY_CONFLICTS**            | `0`                                    | `0` or `1`                         | Optional: `1` backs up the representable subset despite file/prefix key conflicts, with a warning. |
 
 ## Helper Scripts
 

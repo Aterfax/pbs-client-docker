@@ -9,7 +9,8 @@ LABEL maintainer="Aterfax"
 # Install runtime dependencies
 # jq, curl and hostname are used by the helper scripts and healthchecks;
 # install them explicitly rather than relying on the base image.
-RUN apt-get update && apt-get install -y wget cron expect nullmailer bsd-mailx ca-certificates curl jq hostname qrencode libfuse3-4 && \
+# fuse3 provides fusermount3 for optional S3 FUSE mount sources.
+RUN apt-get update && apt-get install -y wget cron expect nullmailer bsd-mailx ca-certificates curl jq hostname qrencode libfuse3-4 fuse3 && \
     rm -rf /var/lib/apt/lists/*
 
 # Copy the locally-built ARM64 packages from host (to be provided by workflow)
@@ -17,6 +18,10 @@ COPY ./packages/*.deb /tmp/
 
 # Install the ARM64 packages
 RUN dpkg -i /tmp/proxmox-backup-client_*.deb || apt-get -f install -y && rm -rf /tmp/*
+
+# rclone for optional S3 FUSE mount sources (see README). Pinned; the
+# multi-arch image resolves to the build platform.
+COPY --from=rclone/rclone:1.71.0 /usr/local/bin/rclone /usr/local/bin/rclone
 
 # Create backup mount point
 RUN mkdir /backups
