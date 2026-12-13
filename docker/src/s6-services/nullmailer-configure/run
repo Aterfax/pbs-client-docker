@@ -1,13 +1,12 @@
 #!/usr/bin/with-contenv bash
+# shellcheck shell=bash
 
-# Define a logging function to prefix output to the docker logs.
-output_to_log() {
-    while IFS= read -r line; do
-        echo "[mailer-configuration] $(date +"%Y-%m-%d %H:%M:%S") $line"
-    done
-}
-# Redirect all subsequent command outputs to output_to_log
-exec > >(output_to_log)
+# Source the shared logger after setting the prefix. This prefixes both
+# stdout and stderr with "[mailer-configuration] timestamp" for the docker logs.
+# shellcheck disable=SC2034 # used by the sourced logger
+log_prefix="mailer-configuration"
+# shellcheck source=/dev/null
+source "${PBS_CLIENT_LOGGER_FUNCTION:-/usr/local/sbin/logger_function}"
 
 # Mail disabled if no relay defined
 if [ -z "${SMTP_HOST:-}" ]; then
