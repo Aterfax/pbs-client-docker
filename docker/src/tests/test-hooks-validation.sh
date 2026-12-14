@@ -241,4 +241,85 @@ cleanup_tmp "$tmp"
 
 ########################################
 
+print_test "partial final line is not glued to the exit status line"
+
+tmp=$(create_tmp)
+
+cat > "$tmp/partial.sh" <<EOF
+#!/usr/bin/env bash
+printf 'no trailing newline'
+EOF
+
+chmod +x "$tmp/partial.sh"
+export HOOK_TIMEOUT=10
+
+output=$(run_hook_dir "$tmp")
+
+# The partial line gets its own prefixed line, and the exit status
+# starts a fresh line rather than following it on the same one.
+assert_contains "$output" "^\[user-hooks\]\[$tmp/partial.sh\] no trailing newline$"
+assert_contains "$output" "^\[user-hooks\]\[$tmp/partial.sh\] Exited status 0$"
+
+cleanup_tmp "$tmp"
+
+########################################
+
+print_test "stderr is prefixed and whitespace and backslashes survive"
+
+tmp=$(create_tmp)
+
+cat > "$tmp/messy.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '  indented \\path  \n'
+printf 'to stderr\n' >&2
+printf '\n'
+EOF
+
+chmod +x "$tmp/messy.sh"
+
+output=$(run_hook_dir "$tmp")
+
+assert_contains "$output" "^\[user-hooks\]\[$tmp/messy.sh\]   indented \\\\path  $"
+assert_contains "$output" "^\[user-hooks\]\[$tmp/messy.sh\] to stderr$"
+assert_contains "$output" "^\[user-hooks\]\[$tmp/messy.sh\] $"
+
+cleanup_tmp "$tmp"
+
+########################################
+
+print_test "hook output is emitted live, not block-buffered"
+
+tmp=$(create_tmp)
+
+cat > "$tmp/slow.sh" <<EOF
+#!/usr/bin/env bash
+echo first line
+sleep 3
+echo second line
+EOF
+
+chmod +x "$tmp/slow.sh"
+
+run_hook_dir "$tmp" > "$tmp/out.log" &
+runner=$!
+
+# The first line must appear while the hook is still sleeping.
+live=0
+for _ in $(seq 1 20); do
+    if grep -q "first line" "$tmp/out.log" 2>/dev/null; then
+        live=1
+        break
+    fi
+    sleep 0.1
+done
+
+wait "$runner"
+
+assert_equals 1 "$live"
+assert_contains "$(cat "$tmp/out.log")" "second line"
+
+cleanup_tmp "$tmp"
+
+########################################
+
 echo "All hook validation tests passed"
