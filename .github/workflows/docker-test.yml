@@ -61,13 +61,16 @@ jobs:
       - name: Image ID
         run: echo ${{ steps.docker_build.outputs.imageid }}
 
-      # Smoke test: the client binary must execute and the helper
-      # scripts must be present and executable in the built image.
+      # Smoke test: the client binary must execute, the helper scripts
+      # must be present and executable, and OpenSSL must offer the
+      # post-quantum hybrid group the trixie rebase exists for.
       - name: Smoke test client and helpers
         run: |
           docker run --rm --entrypoint proxmox-backup-client pbs-client:test version
           docker run --rm --entrypoint /bin/bash pbs-client:test -c \
             'test -x /usr/local/sbin/backupnow && test -x /usr/local/sbin/lastbackup && test -x /usr/local/sbin/restore-backup'
+          docker run --rm --entrypoint /bin/bash pbs-client:test -c \
+            'openssl list -tls1_3 -tls-groups | grep -qw X25519MLKEM768'
 
       # Smoke test: the container must boot its s6 services and start
       # cron with a fake configuration. UNENCRYPTED and CRON_BACKUP_ONLY

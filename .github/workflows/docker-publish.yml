@@ -60,7 +60,7 @@ jobs:
           docker buildx build \
             -o proxmox-backup-arm64/packages \
             --build-arg buildoptions="cross github client" \
-            --build-arg baseimage=debian:bookworm-slim \
+            --build-arg baseimage=debian:trixie-slim \
             --platform linux/amd64 \
             -f proxmox-backup-arm64/.github/Dockerfile.crosscompile-arm64 \
             proxmox-backup-arm64

@@ -2,7 +2,7 @@
 # Proxmox Backup Solution Client Dockerfile.
 #
 #
-FROM ghcr.io/linuxserver/baseimage-debian:bookworm
+FROM ghcr.io/linuxserver/baseimage-debian:trixie
 
 LABEL maintainer="Aterfax"
 
@@ -10,8 +10,8 @@ LABEL maintainer="Aterfax"
 RUN apt-get update && apt-get install -y wget cron expect nullmailer bsd-mailx ca-certificates
 
 # Get the Proxmox signing keys and add to trust store
-RUN curl -o /etc/apt/trusted.gpg.d/proxmox-release-bookworm.gpg https://enterprise.proxmox.com/debian/proxmox-release-bookworm.gpg && \
-echo "deb http://download.proxmox.com/debian/pbs-client bookworm main" > /etc/apt/sources.list.d/pbs-client.list
+RUN curl -fsSL -o /usr/share/keyrings/proxmox-archive-keyring.gpg https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg && \
+printf 'Types: deb\nURIs: http://download.proxmox.com/debian/pbs-client\nSuites: trixie\nComponents: main\nSigned-By: /usr/share/keyrings/proxmox-archive-keyring.gpg\n' > /etc/apt/sources.list.d/pbs-client.sources
 
 # Run updates, installs and clean up to minimise image size
 RUN apt-get update && \
