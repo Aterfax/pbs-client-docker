@@ -13,7 +13,6 @@ on:
         type: choice
         description: Base Docker image
         options:
-          - debian:bookworm-slim
           - debian:trixie-slim
           - ubuntu:noble
           - ubuntu:jammy

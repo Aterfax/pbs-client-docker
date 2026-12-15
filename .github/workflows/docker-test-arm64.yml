@@ -12,7 +12,7 @@ on:
       baseimage:
         type: choice
         options:
-          - debian:bookworm-slim
+          - debian:trixie-slim
   # reusable so docker-publish.yml can gate publishing on these checks
   workflow_call:
 
@@ -27,7 +27,7 @@ jobs:
 
     env:
       PACKAGE: ${{ github.event.inputs.package || 'client' }}
-      BASEIMAGE: ${{ github.event.inputs.baseimage || 'debian:bookworm-slim' }}
+      BASEIMAGE: ${{ github.event.inputs.baseimage || 'debian:trixie-slim' }}
   
     steps:
       # Checkout repo with submodule
