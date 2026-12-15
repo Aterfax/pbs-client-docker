@@ -2,14 +2,12 @@
 # shellcheck shell=bash
 # This script runs once as the container starts to get a snapshot of the environment variables.
 
-# Define a logging function to prefix output to the docker logs.
-output_to_log() {
-    while IFS= read -r line; do
-        echo "[env-test] $(date +"%Y-%m-%d %H:%M:%S") $line"
-    done
-}
-# Redirect all subsequent command outputs to output_to_log
-exec > >(output_to_log)
+# Source the shared logger after setting the prefix. This prefixes both
+# stdout and stderr with "[env-test] timestamp" for the docker logs.
+# shellcheck disable=SC2034 # used by the sourced logger
+log_prefix="env-test"
+# shellcheck source=/dev/null
+source "${PBS_CLIENT_LOGGER_FUNCTION:-/usr/local/sbin/logger_function}"
 
 # Set up error handling
 handle_error() {

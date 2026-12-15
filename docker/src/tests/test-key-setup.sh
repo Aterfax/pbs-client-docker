@@ -92,6 +92,7 @@ setup_case() {
     export PBS_CLIENT_CONFIG_DIR="$CONFIG"
     export PBS_CLIENT_EXPECT_BIN="${STUB_BIN}/expect"
     export PBS_CLIENT_KEY_SETUP_DIR="${CASE_DIR}/key_setup"
+    export PBS_CLIENT_LOGGER_FUNCTION="${script_dir}/../helper_scripts/logger_function"
     export STUB_EXPECT_LOG="$EXPECT_LOG"
     export UNENCRYPTED="0"
     unset PBS_MASTER_KEY

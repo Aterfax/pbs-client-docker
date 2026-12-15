@@ -3,14 +3,12 @@
 # This script runs once as the container starts to ensure key setup is functional
 # for backups. (Either checking keys or generating new ones).
 
-# Define a logging function to prefix output to the docker logs.
-output_to_log() {
-    while IFS= read -r line; do
-        echo "[key_setup] $(date +"%Y-%m-%d %H:%M:%S") $line"
-    done
-}
-# Redirect all subsequent command outputs to output_to_log
-exec > >(output_to_log)
+# Source the shared logger after setting the prefix. This prefixes both
+# stdout and stderr with "[key_setup] timestamp" for the docker logs.
+# shellcheck disable=SC2034 # used by the sourced logger
+log_prefix="key_setup"
+# shellcheck source=/dev/null
+source "${PBS_CLIENT_LOGGER_FUNCTION:-/usr/local/sbin/logger_function}"
 
 # Set up error handling
 handle_error() {

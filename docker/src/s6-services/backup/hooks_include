@@ -44,13 +44,20 @@ run_hook_dir() {
 
         echo "[user-hooks] run $hook"
 
-        # Pipe the script's stdout/stderr through sed to prefix every line with the hook path.
+        # Prefix every line of the script's stdout/stderr with the hook
+        # path. A read loop rather than sed: sed block-buffers on a pipe,
+        # stalling long-running hook output, and a final line without a
+        # trailing newline would glue onto the Exited status line below.
+        # IFS= and -r keep leading/trailing space and backslashes intact,
+        # and the || test emits that partial final line.
         # Do not toggle errexit here: this file is sourced by the backup
         # script, so a set -e would leak into the caller and abort it on
         # the next failing command (e.g. the backup itself), skipping
         # failure email and healthcheck signalling. PIPESTATUS capture
         # works without it.
-        timeout "$timeout" bash "$hook" 2>&1 | sed "s|^|[user-hooks][$hook] |"
+        timeout "$timeout" bash "$hook" 2>&1 | while IFS= read -r line || [ -n "$line" ]; do
+            printf '[user-hooks][%s] %s\n' "$hook" "$line"
+        done
         # Capture the first command in the pipe exit code
         rc=${PIPESTATUS[0]}
 

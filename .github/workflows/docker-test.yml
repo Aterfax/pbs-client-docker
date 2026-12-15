@@ -38,6 +38,9 @@ jobs:
       - name: Test setup check secret sources.
         run: bash docker/src/tests/test-setup-check.sh
 
+      - name: Test shared logger function.
+        run: bash docker/src/tests/test-logger.sh
+
       - name: Force permissions fix.
         run: sudo apt-get update && sudo apt-get install dos2unix -y && cd docker && bash dos2unix.sh
 
