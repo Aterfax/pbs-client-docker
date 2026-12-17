@@ -2,25 +2,80 @@
 # shellcheck shell=bash
 
 # =============================================================================
-# Run an immediate backup script.
-# Executes the primary system backup routine and then includes the full logic 
-# from the s6-overlay backup service script which does the actual backup.
+# backupnow: run a backup immediately, instead of waiting for cron.
 #
-# Must be run within the container. i.e. start a terminal in the container:
-#        docker exec -it container_name bash
+# Runs the same backup logic as the scheduled backup (pre/post hooks,
+# email and healthchecks notifications, last-success marker). The
+# exit status is the backup's exit status: 0 only if it succeeded.
+# Run with --help for full usage. Any other argument is an error and
+# no backup is started.
 # =============================================================================
+
+usage() {
+    cat <<'EOF'
+Usage: backupnow
+
+Run a backup immediately, instead of waiting for the cron schedule.
+
+This runs exactly the same backup as the scheduled one: every
+directory under /backups is backed up to the configured datastore
+and namespace, with pre/post hooks, email and healthchecks
+notifications, and the last-success marker that lastbackup reports.
+It also runs when CRON_BACKUP_ONLY=1 skipped the initial backup at
+container start.
+
+Options:
+  -h, --help         Show this help and exit. No backup is started.
+Any other argument is an error and no backup is started, so a typo
+can never trigger a backup by accident.
+
+Exit status is the backup's exit status: 0 only if the backup
+succeeded, non-zero otherwise. A failed manual backup does not
+update the last-success timestamp reported by lastbackup.
+
+Run inside the container, e.g.:
+    docker exec -it pbs-client backupnow
+See also: pbs-helpers, lastbackup, list-all-backups.
+EOF
+}
+
+# -h/--help as the first argument prints help and does nothing else.
+# Any other argument, including an empty string, is an error: asking
+# for help, or mistyping an argument, must never trigger the action.
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+esac
+if [ "$#" -ne 0 ]; then
+    echo "Error: backupnow takes no arguments, got: $*" >&2
+    echo >&2
+    usage >&2
+    exit 2
+fi
+
+run_include="${PBS_CLIENT_RUN_INCLUDE:-/etc/s6-overlay/s6-rc.d/backup/run_include}"
+if [ ! -r "$run_include" ]; then
+    echo "Error: cannot read $run_include." >&2
+    echo "backupnow must be run inside the pbs-client container, e.g.:" >&2
+    echo "    docker exec -it pbs-client backupnow" >&2
+    exit 1
+fi
 
 # Touch the attempt marker so the backup runs even when the initial
 # backup was skipped with CRON_BACKUP_ONLY=1. This is deliberately not
 # the last-success timestamp: a manual run that fails must not make
 # lastbackup report a success. The override exists for the tests.
 attemptfile="${PBS_CLIENT_ATTEMPT_FILE:-/tmp/pbs_client_backup_attempted}"
-touch "$attemptfile"
+if ! touch "$attemptfile"; then
+    echo "Error: cannot create the backup attempt marker $attemptfile." >&2
+    exit 1
+fi
 
 # Run the main backup logic from the s6 overlay service configuration.
-# This file contains the actual commands needed to perform data backups.
 # Its exit code becomes this script's exit code. Run via bash rather
 # than its shebang: this helper already runs under with-contenv, so the
 # container environment is already loaded. The override exists for the
 # regression tests.
-bash "${PBS_CLIENT_RUN_INCLUDE:-/etc/s6-overlay/s6-rc.d/backup/run_include}"
+bash "$run_include"

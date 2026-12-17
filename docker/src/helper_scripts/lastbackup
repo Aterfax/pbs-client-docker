@@ -2,22 +2,67 @@
 # shellcheck shell=bash
 
 # =============================================================================
-# Last backup timestamp display script
-# Shows the timestamp of the last successful backup run
-# e.g.
+# lastbackup: show when the last successful backup finished.
 #
-# root@pbs-client:/# lastbackup 
-# 2026-07-25 14:35:01
-#
-# Must be run within the container. i.e. start a terminal in the container:
-#        docker exec -it container_name bash
+# Prints the timestamp recorded by the backup service in this
+# container, or a message if no backup has succeeded since the
+# container started. Run with --help for full usage.
 # =============================================================================
+
+usage() {
+    cat <<'EOF'
+Usage: lastbackup
+
+Show the time the last successful backup finished, for example:
+
+    2026-01-01 14:35:01
+
+If no backup has succeeded since this container started, that is
+reported instead. Failed backups never update the timestamp.
+
+This is a container-local marker, not a query of the Proxmox Backup
+Server: it resets when the container is recreated, and it says
+nothing about snapshots made by other containers. Use
+list-all-backups to see the snapshots actually on the server.
+
+Options:
+  -h, --help         Show this help and exit.
+Any other argument is an error.
+
+Exit status is 0 whether or not a successful backup is recorded;
+check the output, or use list-all-backups, for monitoring. It is 1
+only if the marker file exists but cannot be read.
+
+Run inside the container, e.g.: docker exec -it pbs-client lastbackup
+See also: pbs-helpers, backupnow, list-all-backups.
+EOF
+}
+
+# -h/--help as the first argument prints help and does nothing else.
+# Any other argument, including an empty string, is an error: asking
+# for help, or mistyping an argument, must never trigger the action.
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+esac
+if [ "$#" -ne 0 ]; then
+    echo "Error: lastbackup takes no arguments, got: $*" >&2
+    echo >&2
+    usage >&2
+    exit 2
+fi
 
 # Holds the last successful backup timestamp only; failures never update it.
 # The override exists for the regression tests.
 lastrunfile="${PBS_CLIENT_LAST_SUCCESS_FILE:-/tmp/pbs_client_lastrun}"
 
 if [ -s "$lastrunfile" ]; then
+    if [ ! -f "$lastrunfile" ] || [ ! -r "$lastrunfile" ]; then
+        echo "Error: cannot read the last-success marker $lastrunfile." >&2
+        exit 1
+    fi
     cat "$lastrunfile"
 else
     echo "No successful backup since container start yet."
