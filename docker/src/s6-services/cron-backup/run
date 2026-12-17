@@ -22,7 +22,7 @@ source /usr/local/sbin/cron-validation-functions
 
 if ! validate_cron_expression "$CRON_SCHEDULE"; then
     echo -e "Invalid cron expression: $CRON_SCHEDULE \n"
-    echo "Please define a valid cron time expression for CRON_SCHEDULE, e.g. \"*/5 * * * *\" as defined by https://regex101.com/r/oGYmrm/1"
+    echo "Please define a valid Debian cron expression for CRON_SCHEDULE: five fields (minute hour day-of-month month day-of-week), e.g. \"0 */4 * * *\", or a nickname such as @daily. Quartz syntax (?, L, #, @every) is not supported by Debian cron."
     sleep 60
     exit 1
 fi

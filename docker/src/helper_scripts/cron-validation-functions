@@ -2,50 +2,147 @@
 # shellcheck shell=bash
 
 # =============================================================================
-# cron validation functions
-# Provides tools to check if cron expressions are valid
+# cron-validation-functions: check whether a cron expression is valid.
+#
+# Internal library, not a command. It is sourced by the cron-backup
+# service to validate CRON_SCHEDULE before writing the cron file.
+# validate_cron_expression takes the expression as $1 and returns 0
+# if it is valid, 1 if it is not.
+#
+# The grammar is the one the container's Debian cron actually
+# accepts: five fields (minute, hour, day of month, month, day of
+# week) made of numbers, three-letter month/day names, lists,
+# ranges and steps, or one of the @nicknames. Quartz syntax (?, L,
+# #, a year field, @every) is rejected: Debian cron silently ignores
+# a schedule it cannot parse, so accepting it here would mean no
+# backups and no error.
 # =============================================================================
 
-# Check if a cron expression is valid
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    cat <<'EOF'
+cron-validation-functions is an internal library sourced by the
+cron-backup service to validate CRON_SCHEDULE. It is not a command
+and does nothing when run directly. Run pbs-helpers for the list of
+helper commands.
+EOF
+    case "${1:-}" in
+        -h|--help) exit 0 ;;
+        *) exit 2 ;;
+    esac
+fi
+
+# Resolve one cron field value to a number.
+# $1 = value (number or three-letter name), $2 = minimum, $3 = maximum,
+# $4 = space-separated names for values starting at $2, or empty.
+# Prints the number, or returns 1 if the value is not valid here.
+_cron_field_value() {
+    local value="$1" min="$2" max="$3" names="$4"
+    if [[ "$value" =~ ^[0-9]+$ ]]; then
+        # Strip leading zeros, then cap the length so the arithmetic
+        # cannot overflow on absurd inputs. 10# keeps the remaining
+        # value decimal, not octal.
+        value="${value#"${value%%[!0]*}"}"
+        [ -n "$value" ] || value=0
+        [ "${#value}" -le 9 ] || return 1
+        value=$((10#$value))
+        if [ "$value" -ge "$min" ] && [ "$value" -le "$max" ]; then
+            echo "$value"
+            return 0
+        fi
+        return 1
+    fi
+    if [ -n "$names" ] && [[ "$value" =~ ^[A-Za-z]{3}$ ]]; then
+        local upper="${value^^}" name index=0
+        for name in $names; do
+            if [ "$upper" = "$name" ]; then
+                echo $((min + index))
+                return 0
+            fi
+            index=$((index + 1))
+        done
+    fi
+    return 1
+}
+
+# Validate one cron field.
+# $1 = field text, $2 = minimum, $3 = maximum, $4 = names or empty.
+# A field is a comma-separated list of "*", "*/step", a single value,
+# or a "low-high" range with an optional "/step".
+_validate_cron_field() {
+    local field="$1" min="$2" max="$3" names="$4"
+    local -a elements=()
+    local element base step
+    IFS=',' read -ra elements <<< "$field"
+    # read drops a trailing empty element, so check the commas
+    # explicitly: no leading, trailing or doubled commas.
+    case "$field" in
+        ,*|*,|*,,*) return 1 ;;
+    esac
+    [ "${#elements[@]}" -ge 1 ] || return 1
+    for element in "${elements[@]}"; do
+        base="$element"
+        step=""
+        if [[ "$element" == */* ]]; then
+            base="${element%%/*}"
+            step="${element#*/}"
+            # Step must be a positive whole number. A step larger
+            # than the field range is allowed by cron (it then only
+            # matches the first value), so only zero is rejected.
+            # Matched as text so a huge step cannot overflow.
+            [[ "$step" =~ ^0*[1-9][0-9]*$ ]] || return 1
+        fi
+        if [ "$base" = "*" ]; then
+            continue
+        fi
+        if [[ "$base" == *-* ]]; then
+            # Debian cron accepts reversed ranges such as FRI-SUN or
+            # 17-9 (they wrap), so only the endpoints are checked.
+            _cron_field_value "${base%%-*}" "$min" "$max" "$names" >/dev/null || return 1
+            _cron_field_value "${base#*-}" "$min" "$max" "$names" >/dev/null || return 1
+        else
+            # A step after a single value (e.g. "2/5") is not part of
+            # the documented Debian cron grammar.
+            [ -z "$step" ] || return 1
+            _cron_field_value "$base" "$min" "$max" "$names" >/dev/null || return 1
+        fi
+    done
+    return 0
+}
+
+# Check if a cron expression is valid for the container's Debian cron.
 # Args: $1 - cron expression to validate
 # Returns: 0 if valid, 1 if invalid
 validate_cron_expression() {
-    local cron_expression="$1"
-    # Regex pattern for cron validation
-    # https://stackoverflow.com/a/63729682
-    # https://regex101.com/r/RtLgqG
-    local regex='^((((\d+,)+\d+|(\d+(\/|-|#)\d+)|\d+L?|\*(\/\d+)?|L(-\d+)?|\?|[A-Z]{3}(-[A-Z]{3})?) ?){5,7})|(@(annually|yearly|monthly|weekly|daily|hourly|reboot))|(@every (\d+(ns|us|µs|ms|s|m|h))+)$'
+    local cron_expression="${1:-}"
 
-    # Test the expression against the regex
-    if echo "$cron_expression" | grep -Pq "$regex"; then
-        return 0  # Valid expression
-    else
-        return 1  # Invalid expression
-    fi
-}
+    # A newline would inject extra lines into the cron file the
+    # expression is written into, so it is never valid here.
+    case "$cron_expression" in
+        *$'\n'*|*$'\r'*) return 1 ;;
+    esac
 
-# Test a cron expression that should be valid
-# Args: $1 - cron expression expected to pass validation
-# Returns: 0 if passed, 1 if failed
-assert_valid_cron() {
-    local cron_expr="$1"
-    if validate_cron_expression "$cron_expr"; then
-        echo "PASS: '$cron_expr' is a valid cron expression."
-    else
-        echo "FAIL: '$cron_expr' is expected to be a valid cron expression but is not."
-        return 1  # Set non-zero exit status for failure
-    fi
-}
+    local -a fields=()
+    read -ra fields <<< "$cron_expression"
 
-# Test a cron expression that should be invalid
-# Args: $1 - cron expression expected to fail validation
-# Returns: 0 if passed, 1 if failed
-assert_invalid_cron() {
-    local cron_expr="$1"
-    if ! validate_cron_expression "$cron_expr"; then
-        echo "PASS: '$cron_expr' is an invalid cron expression."
-    else
-        echo "FAIL: '$cron_expr' is expected to be an invalid cron expression but is not."
-        return 1  # Set non-zero exit status for failure
+    if [ "${#fields[@]}" -eq 1 ]; then
+        case "${fields[0]}" in
+            @annually|@yearly|@monthly|@weekly|@daily|@midnight|@hourly|@reboot)
+                return 0
+                ;;
+            *)
+                return 1
+                ;;
+        esac
     fi
+    [ "${#fields[@]}" -eq 5 ] || return 1
+
+    _validate_cron_field "${fields[0]}" 0 59 "" || return 1
+    _validate_cron_field "${fields[1]}" 0 23 "" || return 1
+    _validate_cron_field "${fields[2]}" 1 31 "" || return 1
+    _validate_cron_field "${fields[3]}" 1 12 \
+        "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC" || return 1
+    # Day of week: 0 and 7 are both Sunday.
+    _validate_cron_field "${fields[4]}" 0 7 \
+        "SUN MON TUE WED THU FRI SAT" || return 1
+    return 0
 }
