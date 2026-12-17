@@ -7,7 +7,9 @@ FROM ghcr.io/linuxserver/baseimage-debian:trixie
 LABEL maintainer="Aterfax"
 
 # Get initial required packages
-RUN apt-get update && apt-get install -y wget cron expect nullmailer bsd-mailx ca-certificates
+# jq, curl and hostname are used by the helper scripts and healthchecks;
+# install them explicitly rather than relying on the base image.
+RUN apt-get update && apt-get install -y wget cron expect nullmailer bsd-mailx ca-certificates curl jq hostname
 
 # Get the Proxmox signing keys and add to trust store
 RUN curl -fsSL -o /usr/share/keyrings/proxmox-archive-keyring.gpg https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg && \
