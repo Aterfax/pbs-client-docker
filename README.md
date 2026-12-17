@@ -14,8 +14,9 @@
 
 Reading and using the ``docker-compose\docker-compose.yml`` and example ``.env.example`` file should be illustrative on how to use this container. 
 
-There are also various helper scripts available when using the shell inside the container 
-which can be seen here: https://github.com/Aterfax/pbs-client-docker/tree/main/docker/src/helper_scripts
+There are also various helper scripts available when using the shell inside the container.
+Run ``pbs-helpers`` inside the container for the list with descriptions, or see
+[Helper Scripts](#helper-scripts) below.
 
 For more in depth instructions, see: [Using-the-DockerHub-provided-image](#Using-the-DockerHub-provided-image)
 
@@ -73,7 +74,7 @@ For more in depth instructions, see: [Using-the-DockerHub-provided-image](#Using
 * Restart the container and check the logs to confirm a successful backup.
   * You can start a backup with the ``backupnow`` command from inside the container, i.e. ``docker exec -it pbs-client backupnow``
 * If you need to run custom bash scripts before or after the backup completes, you can supply these with the ``$PRE_HOOK_DIR`` and ``POST_HOOK_DIR`` mechanism / directories. See the ``.env.example`` and ensure you mount the required directories within the container in the ``docker-compose.yml``.
-* Review the other helper scripts [from here](https://github.com/Aterfax/pbs-client-docker/tree/main/docker/src/helper_scripts) which are also available from the container terminal.
+* Review the other helper scripts with ``pbs-helpers`` from the container terminal; each one also takes ``--help`` for a full description. See [Helper Scripts](#helper-scripts).
 
 
 ### Using a self built image
@@ -136,7 +137,7 @@ The following environment variables can be configured to customize the behavior 
 | **PBS_FINGERPRINT**                   | *(empty)*                              | SHA1 fingerprint                   | Optional: Required if using a self-signed SSL certificate.           |
 | **PBS_DATASTORE_NS**                  | `test`                                 | Any string                         | Optional: Namespace within datastore.                                |
 | **PBS_BACKUP_CMD_APPEND_EXTRA_OPTS**  | *(empty)*                              | Any valid PBS CLI option           | Optional: Extra options appended to `proxmox-backup-client backup`. Word-split on spaces; quoting is not honoured, so option values containing spaces cannot be passed this way. |
-| **PBS_RESTORE_CMD_APPEND_EXTRA_OPTS** | *(empty)*                              | Any valid PBS CLI option           | Optional: Extra options appended to `proxmox-backup-client restore`. |
+| **PBS_RESTORE_CMD_APPEND_EXTRA_OPTS** | *(empty)*                              | Any valid PBS CLI option           | Optional: Extra options appended to `proxmox-backup-client restore` by `restore-backup`. Word-split on spaces; quoting is not honoured, so option values containing spaces cannot be passed this way. |
 | **HEALTHCHECKSUUID**                  | `00000000-0000-0000-0000-000000000000` | Valid UUID                         | Optional: Healthchecks.io UUID for monitoring.                       |
 | **HEALTHCHECKSHOSTNAME**              | `https://healthchecks.mydomain.com`    | Valid URL                          | Optional: Healthchecks.io host.                                      |
 | **HEALTHCHECKS_SELF_HOSTED**          | `true`                                 | `true` or `false`                  | Optional: Whether Healthchecks.io is self-hosted.                    |
@@ -158,20 +159,33 @@ The following environment variables can be configured to customize the behavior 
 
 ## Helper Scripts
 
-Various utility scripts are available within the container shell to assist with backup management, restoration, monitoring, and validation. These can be found at [`docker/src/helper_scripts`](https://github.com/Aterfax/pbs-client-docker/tree/main/docker/src/helper_scripts).
+Utility scripts are available within the container shell to assist with backup management, restoration and monitoring. Their source is at [`docker/src/helper_scripts`](https://github.com/Aterfax/pbs-client-docker/tree/main/docker/src/helper_scripts).
 
-> [!NOTE]  
+> [!NOTE]
 > These commands must be run within the container. i.e. start a terminal in the container:
 > ``docker exec -it container_name bash``
+>
+> Run ``pbs-helpers`` for this list inside the container, and any helper with ``-h`` or ``--help`` for its full description, options and examples. Asking for help never starts a backup or a restore, and unknown arguments are an error rather than being ignored.
 
 **Backup & Restore:**
 
-* **`restore-backup`** - Interactive script to select a backup time, choose a specific file to restore (e.g., `.pxar`, `.pcat`, encrypted keys), and specify the target directory with confirmation prompts.
-* **`list-all-backups`** - Lists all available backups on the Proxmox Backup Server with their type, hostname, timestamp, and size in MB.
-* **`list-all-backup-files`** - Displays all files across all backups (`.pxar`, `.pcat`, encrypted keys) grouped by timestamp for comprehensive inventory review.
-* **`list-backup-files`** - Shows all files within a single selected backup for focused inspection before restoration.
-* **`lastbackup`** - Shows the timestamp of the last successful backup run to verify schedule execution.
-* **`backupnow`** - Runs an immediate manual backup from inside the container. Exits non-zero if the backup fails.
+* **`backupnow`** - Runs an immediate manual backup, exactly as the scheduled backup does (hooks, notifications, last-success marker), even if `CRON_BACKUP_ONLY=1` skipped the initial backup. Exits non-zero if the backup fails.
+* **`restore-backup`** - Restores one archive file from a backup snapshot. Interactive by default (choose a snapshot, an archive file and a target, then confirm the exact command; end of input or answering anything other than Enter/y/yes aborts). It also runs non-interactively, e.g. ``restore-backup --yes host/pbs-client/2026-01-01T00:00:00Z backups-data.pxar.didx /tmp/restored-data``. Directory archives (`.pxar.didx`) are extracted into a target directory, which may be any writable path and is created if missing; other archives (such as `index.json.blob` or `rsa-encrypted.key.blob`) are restored to a target file. `--allow-existing-dirs`, `--overwrite` and `--pattern GLOB` are passed to the PBS client.
+* **`lastbackup`** - Shows when the last successful backup in this container finished, or that none has succeeded since the container started. This is a container-local marker, not a query of the server; use `list-all-backups` for the snapshots actually on the server.
+
+**Inspecting backups:**
+
+* **`list-all-backups`** - Lists backup snapshots in the configured namespace, oldest first, with their size, e.g. ``host/pbs-client/2026-01-01T00:00:00Z  1.00 MiB``.
+* **`list-all-backup-files`** - Lists the archive files in every backup snapshot, grouped by snapshot.
+* **`list-backup-files`** - Lists the archive files in one backup snapshot, chosen from a menu or given as an argument, e.g. ``list-backup-files host/pbs-client/2026-01-01T00:00:00Z``.
+
+The three listing helpers and the `restore-backup` menu show only snapshots whose backup ID is this container's hostname by default, because that is the ID the scheduled backup creates. After recreating the container under a new hostname, or to restore another host's backup, use `--all` to show every backup ID in the namespace or `--backup-id ID` for a specific one. The namespace is `PBS_DATASTORE_NS` unless `--ns NS` is given (`--ns ''` for the root namespace); snapshots in other namespaces are not shown. If `PBS_BACKUP_CMD_APPEND_EXTRA_OPTS` sets `--backup-id` or `--ns` for the scheduled backup, pass the same values to the helpers. If PBS cannot be reached or rejects the request, these helpers exit non-zero with the client's error, rather than looking like an empty datastore.
+
+**Information and internal helpers:**
+
+* **`pbs-helpers`** - Lists the helper commands with a one-line description of each. ``pbs-helpers restore-backup`` shows that helper's full help.
+* **`send-mail-notification`** - Internal: queues a backup success/failure email via nullmailer. The backup service calls it after each backup; it does nothing when `SMTP_HOST` is not set.
+* **`helper-common-functions`**, **`logger_function`** and **`cron-validation-functions`** are internal libraries sourced by the helpers and services, not commands. Running one directly prints a description of what it is for.
 
 Backup directory names under ``/backups`` are converted to archive names by replacing characters outside ``[a-zA-Z0-9_-]`` with underscores. If two directories would produce the same archive name (for example ``a.b`` and ``a_b``), the backup fails with an error before contacting the PBS server, rather than risking one directory silently overwriting the other in the snapshot. Rename one directory to resolve this. Directory names containing spaces are supported.
 

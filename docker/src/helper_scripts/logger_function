@@ -11,6 +11,19 @@
 # for the docker logs. PBS_CLIENT_LOGGER_FUNCTION overrides the sourced
 # path in the service scripts so tests can run them from a checkout.
 
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    cat <<'EOF'
+logger_function is an internal library sourced by the s6 services to
+prefix their log output with "[service] timestamp". It is not a
+command and does nothing when run directly. Run pbs-helpers for the
+list of helper commands.
+EOF
+    case "${1:-}" in
+        -h|--help) exit 0 ;;
+        *) exit 2 ;;
+    esac
+fi
+
 # Check if log_prefix is set; if not, set it to "unknown"
 if [[ -z "${log_prefix:-}" ]]; then
     log_prefix="unknown"

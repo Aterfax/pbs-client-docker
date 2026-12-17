@@ -1,33 +1,120 @@
 #!/usr/bin/env bash
+# shellcheck shell=bash
+
+# =============================================================================
+# send-mail-notification: queue a backup success/failure email.
+#
+# Internal helper called by the backup service after each backup; it
+# is not normally run by hand. It does nothing (exit 0) when SMTP is
+# not configured. Run with --help for full usage.
+# =============================================================================
+
+usage() {
+    cat <<'EOF'
+Usage: send-mail-notification SUCCESS|FAILURE
+
+Internal helper: queue an email notification that a backup succeeded
+or failed. The backup service calls this after each backup when
+EMAIL_ON_SUCCESS / EMAIL_ON_FAILURE allow it; it is not normally run
+by hand, but running it manually queues a test notification with the
+given status.
+
+If SMTP_HOST is not set, no email is configured and this exits 0
+without doing anything. Otherwise SMTP_FROM and SMTP_TO must be set;
+the message is handed to nullmailer, which delivers it using the
+SMTP settings configured for the container.
+
+Options:
+  -h, --help         Show this help and exit. No email is queued.
+Any other argument, or a status other than SUCCESS or FAILURE, is an
+error and no email is queued.
+
+Exit status is 0 if the notification was queued (or SMTP is not
+configured), non-zero if it could not be queued.
+
+See also: pbs-helpers.
+EOF
+}
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+esac
+
+if [ "$#" -ne 1 ]; then
+    echo "Error: send-mail-notification takes exactly one argument, SUCCESS or FAILURE." >&2
+    echo >&2
+    usage >&2
+    exit 2
+fi
 
 # $1 = STATUS, either "SUCCESS" or "FAILURE"
 STATUS="$1"
-
-# Validate STATUS
 if [ "$STATUS" != "SUCCESS" ] && [ "$STATUS" != "FAILURE" ]; then
-    echo "[ERROR] Invalid status: $STATUS"
-    exit 1
+    echo "Error: invalid status '$STATUS'; expected SUCCESS or FAILURE." >&2
+    exit 2
 fi
 
-# Exit silently if SMTP is not configured
+# Exit silently if SMTP is not configured.
 [ -z "${SMTP_HOST:-}" ] && exit 0
 
-HOSTNAME=$(hostname)
+if [ -z "${SMTP_FROM:-}" ] || [ -z "${SMTP_TO:-}" ]; then
+    echo "Error: SMTP_HOST is set but SMTP_FROM and SMTP_TO must both be set" \
+        "to send a notification." >&2
+    exit 1
+fi
+case "$SMTP_FROM" in
+    *[[:space:]]*)
+        echo "Error: SMTP_FROM must be a single email address." >&2
+        exit 1
+        ;;
+esac
+case "$SMTP_TO" in
+    *[[:space:]]*)
+        echo "Error: SMTP_TO must be a single email address." >&2
+        exit 1
+        ;;
+esac
+
+HOSTNAME="$(hostname 2>/dev/null || echo unknown)"
 SUBJECT="[PBS] Backup ${STATUS} on ${HOSTNAME}"
 
-# Compose email body
+# Compose email body. Datastore and namespace are included when known
+# so notifications from several containers can be told apart; no
+# credentials or other secrets are ever included.
 if [ "$STATUS" = "SUCCESS" ]; then
     BODY="Backup completed successfully on host ${HOSTNAME}."
 else
     BODY="Backup failed on host ${HOSTNAME}. Please check logs for details."
 fi
+BODY="${BODY}
+Time: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+if [ -n "${PBS_DATASTORE:-}" ]; then
+    BODY="${BODY}
+Datastore: ${PBS_DATASTORE}"
+fi
+namespace="${PBS_DATASTORE_NS:-${PBS_NAMESPACE:-}}"
+if [ -n "$namespace" ]; then
+    BODY="${BODY}
+Namespace: ${namespace}"
+fi
 
-# Send the email via nullmailer, specifying the FROM address
-if echo "${BODY}" | mail -s "${SUBJECT}" -r "${SMTP_FROM}" "${SMTP_TO}"; then
-    echo "0" > /var/spool/nullmailer/trigger
+# Send the email via nullmailer, specifying the FROM address. The
+# trigger file tells the nullmailer service to deliver queued mail
+# now instead of waiting for its next poll; failing to poke it is an
+# error, not a success. The override exists for the tests.
+trigger_file="${PBS_CLIENT_NULLMAILER_TRIGGER:-/var/spool/nullmailer/trigger}"
+if echo "${BODY}" | mail -s "${SUBJECT}" -r "${SMTP_FROM}" -- "${SMTP_TO}"; then
+    if ! echo "0" > "$trigger_file"; then
+        echo "Error: email notification queued but could not trigger" \
+            "nullmailer delivery via $trigger_file." >&2
+        exit 1
+    fi
     echo "Email notification queued successfully for status: ${STATUS}"
 else
     rc=$?
-    echo "ERROR: Failed to send email for status: ${STATUS} (mail exit code: ${rc})" >&2
-    exit ${rc}
+    echo "Error: failed to send email for status: ${STATUS} (mail exit code: ${rc})" >&2
+    exit "$rc"
 fi

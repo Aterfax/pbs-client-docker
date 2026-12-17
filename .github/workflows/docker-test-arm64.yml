@@ -38,6 +38,9 @@ jobs:
           persist-credentials: false
 
       # Enable QEMU for cross-build
+      - name: Test helper scripts.
+        run: bash docker/src/tests/test-helpers.sh
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
 
@@ -68,13 +71,15 @@ jobs:
             -f docker/Dockerfile.arm64 \
             docker
 
-      # Smoke test: the arm64 client binary must execute under QEMU, the
-      # helper scripts must be present and executable, and OpenSSL must
-      # offer the post-quantum hybrid group.
+      # Smoke test: the arm64 client binary must execute under QEMU,
+      # every helper must be present, executable and able to print
+      # its --help without contacting PBS, its jq/curl/hostname
+      # dependencies must be installed, and OpenSSL must offer the
+      # post-quantum hybrid group.
       - name: Smoke test ARM64 client and helpers
         run: |
           docker run --rm --platform linux/arm64 --entrypoint proxmox-backup-client aterfax/pbs-client:arm64-test version
           docker run --rm --platform linux/arm64 --entrypoint /bin/bash aterfax/pbs-client:arm64-test -c \
-            'test -x /usr/local/sbin/backupnow && test -x /usr/local/sbin/lastbackup && test -x /usr/local/sbin/restore-backup'
+            'mkdir -p /run/s6/container_environment && command -v jq curl hostname >/dev/null && for h in backupnow lastbackup list-all-backups list-all-backup-files list-backup-files restore-backup send-mail-notification pbs-helpers helper-common-functions logger_function cron-validation-functions; do test -x /usr/local/sbin/$h && /usr/local/sbin/$h --help >/dev/null || { echo "helper $h failed"; exit 1; }; done && pbs-helpers >/dev/null && pbs-helpers restore-backup >/dev/null'
           docker run --rm --platform linux/arm64 --entrypoint /bin/bash aterfax/pbs-client:arm64-test -c \
             'openssl list -tls1_3 -tls-groups | grep -qw X25519MLKEM768'

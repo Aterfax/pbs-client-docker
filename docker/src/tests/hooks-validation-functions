@@ -3,7 +3,9 @@
 
 # =============================================================================
 # Hooks validation functions
-# Provides test assertion functions for validating hook behaviors
+# Test assertion functions for validating hook behaviors. This is a
+# test-only library: it lives with the tests and is not shipped in
+# the container image.
 # =============================================================================
 
 # Assert that two values are equal
@@ -22,7 +24,8 @@ assert_equals() {
 # Args: $1 - haystack string, $2 - needle substring
 # Returns: exits with code 1 if substring not found, 0 otherwise
 assert_contains() {
-    if ! grep -q "$2" <<< "$1"; then
+    # $2 is a grep pattern, as the hook tests use anchored patterns.
+    if ! grep -q -- "$2" <<< "$1"; then
         echo "ASSERT FAIL: '$2' not found"
         exit 1
     fi
@@ -35,7 +38,7 @@ assert_contains() {
 # Returns: exits with code 1 if codes don't match, 0 otherwise
 assert_exit_code() {
     if [ "$1" -ne "$2" ]; then
-        echo "ASSERT FAIL: exit code $2 expected $1"
+        echo "ASSERT FAIL: expected exit code $2, got $1"
         exit 1
     fi
     echo "Test passed!"

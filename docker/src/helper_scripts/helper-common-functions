@@ -1,0 +1,559 @@
+#!/bin/bash
+# shellcheck shell=bash
+
+# =============================================================================
+# Shared functions for the PBS snapshot helper scripts.
+#
+# This is an internal library, not a command. It is sourced by
+# list-all-backups, list-all-backup-files, list-backup-files and
+# restore-backup, which previously each carried their own copy of the
+# snapshot-list command construction, hostname filtering, timestamp
+# formatting and menu selection logic (with the same bugs in each copy).
+#
+# It provides:
+#   * argument parsing shared by those helpers (-h/--help, --all,
+#     --backup-id, --ns, and restore-backup's extra options), handled
+#     before any configuration is loaded or PBS is contacted, so asking
+#     for help can never start a backup or a restore;
+#   * loading the container configuration via setup_check/run_include
+#     (PBS_CLIENT_SETUP_CHECK_INCLUDE overrides the path for tests);
+#   * fetching and validating `proxmox-backup-client snapshot list`
+#     JSON, with the client's exit code propagated instead of an auth
+#     or network failure looking like an empty datastore;
+#   * filtering snapshots by backup ID (this container's hostname by
+#     default, matching what the backup service creates), sorting them
+#     chronologically, and formatting snapshot paths and sizes;
+#   * menu selection and confirmation prompts that abort on EOF and on
+#     any answer other than Enter/y/yes, so a closed stdin or a "no"
+#     can never fall through into a restore.
+# =============================================================================
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    cat <<'EOF'
+helper-common-functions is an internal library sourced by the PBS
+snapshot helpers (list-all-backups, list-all-backup-files,
+list-backup-files and restore-backup). It is not a command and does
+nothing when run directly. Run pbs-helpers for the list of helper
+commands, or any helper with --help for its description.
+EOF
+    case "${1:-}" in
+        -h|--help) exit 0 ;;
+        *) exit 2 ;;
+    esac
+fi
+
+# jq definitions shared by every snapshot rendering below, so the
+# snapshot path and size formats cannot drift between helpers.
+# shellcheck disable=SC2016 # jq program, not shell expansion
+PBS_HELPER_JQ_DEFS='
+def snapshot_ts: (.["backup-time"] | tonumber | strftime("%Y-%m-%dT%H:%M:%SZ"));
+def snapshot_path: "\(.["backup-type"])/\(.["backup-id"])/\(snapshot_ts)";
+def fixed2: (. * 100 | round) as $hundredths
+    | "\($hundredths / 100 | floor).\($hundredths % 100 | tostring
+        | if length < 2 then "0" + . else . end)";
+def human_size:
+    if . < 1024 then "\(.) B"
+    elif . < 1048576 and (. / 1024 * 100 | round) < 102400
+        then "\(. / 1024 | fixed2) KiB"
+    elif . < 1073741824 and (. / 1048576 * 100 | round) < 102400
+        then "\(. / 1048576 | fixed2) MiB"
+    elif . < 1099511627776 and (. / 1073741824 * 100 | round) < 102400
+        then "\(. / 1073741824 | fixed2) GiB"
+    elif . < 1125899906842624 and (. / 1099511627776 * 100 | round) < 102400
+        then "\(. / 1099511627776 | fixed2) TiB"
+    else "\(. / 1125899906842624 | fixed2) PiB"
+    end;
+'
+
+# Print an error and the caller's usage text to stderr, then exit 2.
+# $1 = usage function name, $2 = error message.
+pbs_helper_usage_error() {
+    echo "Error: $2" >&2
+    echo >&2
+    "$1" >&2
+    exit 2
+}
+
+# Parse the options shared by the snapshot helpers.
+# $1 = usage function name, $2 = 1 to also accept restore-backup's
+#      --yes, --allow-existing-dirs and --pattern options, rest = "$@".
+# Sets PBS_HELPER_POSITIONALS, PBS_HELPER_ALL, PBS_HELPER_BACKUP_ID,
+# PBS_HELPER_NS_OVERRIDE / PBS_HELPER_NS_OVERRIDE_SET and, for restore,
+# PBS_HELPER_YES, PBS_HELPER_ALLOW_EXISTING_DIRS, PBS_HELPER_OVERWRITE
+# and PBS_HELPER_PATTERNS (an array; --pattern may be repeated).
+# -h/--help prints usage and exits 0 before anything else happens.
+pbs_helper_parse_options() {
+    local usage_func="$1" allow_restore_options="$2"
+    shift 2
+    PBS_HELPER_POSITIONALS=()
+    PBS_HELPER_ALL=0
+    PBS_HELPER_BACKUP_ID=""
+    PBS_HELPER_NS_OVERRIDE=""
+    PBS_HELPER_NS_OVERRIDE_SET=0
+    PBS_HELPER_YES=0
+    PBS_HELPER_ALLOW_EXISTING_DIRS=0
+    PBS_HELPER_OVERWRITE=0
+    PBS_HELPER_PATTERNS=()
+    local end_of_options=0 arg value backup_id_seen=0 ns_seen=0
+    while [ "$#" -gt 0 ]; do
+        arg="$1"
+        shift
+        if [ "$end_of_options" -eq 1 ]; then
+            PBS_HELPER_POSITIONALS+=("$arg")
+            continue
+        fi
+        case "$arg" in
+            -h|--help)
+                "$usage_func"
+                exit 0
+                ;;
+            --)
+                end_of_options=1
+                ;;
+            --all)
+                if [ -n "$PBS_HELPER_BACKUP_ID" ]; then
+                    pbs_helper_usage_error "$usage_func" \
+                        "--all and --backup-id cannot be used together."
+                fi
+                PBS_HELPER_ALL=1
+                ;;
+            --backup-id|--backup-id=*)
+                if [ "$backup_id_seen" -eq 1 ]; then
+                    pbs_helper_usage_error "$usage_func" \
+                        "--backup-id may only be given once."
+                fi
+                backup_id_seen=1
+                if [ "$PBS_HELPER_ALL" -eq 1 ]; then
+                    pbs_helper_usage_error "$usage_func" \
+                        "--all and --backup-id cannot be used together."
+                fi
+                if [ "$arg" = "--backup-id" ]; then
+                    [ "$#" -gt 0 ] || pbs_helper_usage_error "$usage_func" \
+                        "--backup-id requires a value."
+                    value="$1"
+                    case "$value" in
+                        -*) pbs_helper_usage_error "$usage_func" \
+                            "--backup-id requires a value, got option-like '$value' (use --backup-id=VALUE if it really starts with -)." ;;
+                    esac
+                    shift
+                else
+                    value="${arg#--backup-id=}"
+                fi
+                [ -n "$value" ] || pbs_helper_usage_error "$usage_func" \
+                    "--backup-id requires a non-empty value."
+                PBS_HELPER_BACKUP_ID="$value"
+                ;;
+            --ns|--ns=*)
+                if [ "$ns_seen" -eq 1 ]; then
+                    pbs_helper_usage_error "$usage_func" \
+                        "--ns may only be given once."
+                fi
+                ns_seen=1
+                if [ "$arg" = "--ns" ]; then
+                    [ "$#" -gt 0 ] || pbs_helper_usage_error "$usage_func" \
+                        "--ns requires a value (use --ns '' for the root namespace)."
+                    value="$1"
+                    case "$value" in
+                        -*) pbs_helper_usage_error "$usage_func" \
+                            "--ns requires a value, got option-like '$value' (use --ns=VALUE if it really starts with -)." ;;
+                    esac
+                    shift
+                else
+                    value="${arg#--ns=}"
+                fi
+                # An empty namespace is meaningful: the root namespace,
+                # overriding PBS_DATASTORE_NS.
+                PBS_HELPER_NS_OVERRIDE="$value"
+                PBS_HELPER_NS_OVERRIDE_SET=1
+                ;;
+            --yes)
+                [ "$allow_restore_options" -eq 1 ] || \
+                    pbs_helper_usage_error "$usage_func" "unknown option: $arg"
+                # shellcheck disable=SC2034 # set for the calling helper
+                PBS_HELPER_YES=1
+                ;;
+            --allow-existing-dirs)
+                [ "$allow_restore_options" -eq 1 ] || \
+                    pbs_helper_usage_error "$usage_func" "unknown option: $arg"
+                # shellcheck disable=SC2034 # set for the calling helper
+                PBS_HELPER_ALLOW_EXISTING_DIRS=1
+                ;;
+            --overwrite)
+                [ "$allow_restore_options" -eq 1 ] || \
+                    pbs_helper_usage_error "$usage_func" "unknown option: $arg"
+                # shellcheck disable=SC2034 # set for the calling helper
+                PBS_HELPER_OVERWRITE=1
+                ;;
+            --pattern|--pattern=*)
+                [ "$allow_restore_options" -eq 1 ] || \
+                    pbs_helper_usage_error "$usage_func" "unknown option: $arg"
+                if [ "$arg" = "--pattern" ]; then
+                    [ "$#" -gt 0 ] || pbs_helper_usage_error "$usage_func" \
+                        "--pattern requires a value."
+                    value="$1"
+                    case "$value" in
+                        -*) pbs_helper_usage_error "$usage_func" \
+                            "--pattern requires a value, got option-like '$value' (use --pattern=VALUE if it really starts with -)." ;;
+                    esac
+                    shift
+                else
+                    value="${arg#--pattern=}"
+                fi
+                [ -n "$value" ] || pbs_helper_usage_error "$usage_func" \
+                    "--pattern requires a non-empty value."
+                PBS_HELPER_PATTERNS+=("$value")
+                ;;
+            -)
+                # A lone dash is a positional argument (conventionally
+                # stdin/stdout); callers validate it themselves.
+                PBS_HELPER_POSITIONALS+=("$arg")
+                ;;
+            -*)
+                pbs_helper_usage_error "$usage_func" "unknown option: $arg"
+                ;;
+            *)
+                PBS_HELPER_POSITIONALS+=("$arg")
+                ;;
+        esac
+    done
+}
+
+# Load the container configuration (repository, credentials, namespace)
+# exactly as the backup service does, and work out the effective
+# namespace. Must be called after pbs_helper_parse_options so that
+# --help and usage errors never need a valid configuration.
+pbs_helper_load_config() {
+    local setup_include="${PBS_CLIENT_SETUP_CHECK_INCLUDE:-/etc/s6-overlay/s6-rc.d/setup_check/run_include}"
+    if [ ! -r "$setup_include" ]; then
+        echo "Error: cannot read $setup_include." >&2
+        echo "This helper must be run inside the pbs-client container, e.g.:" >&2
+        echo "    docker exec -it pbs-client bash" >&2
+        exit 1
+    fi
+    # Sourcing may exit directly on missing/invalid configuration,
+    # which is the desired behaviour for a helper too. Its warnings
+    # and errors go to stderr so helper stdout stays machine-readable.
+    # shellcheck source=/dev/null
+    source "$setup_include" >&2 || {
+        echo "Error: loading the container configuration failed." >&2
+        exit 1
+    }
+    if [ "${PBS_HELPER_NS_OVERRIDE_SET:-0}" -eq 1 ]; then
+        PBS_HELPER_NS="$PBS_HELPER_NS_OVERRIDE"
+    elif [ -n "${PBS_DATASTORE_NS:-}" ]; then
+        PBS_HELPER_NS="$PBS_DATASTORE_NS"
+    else
+        # The client itself falls back to PBS_NAMESPACE; honour it so
+        # the helper and the client agree on the namespace.
+        PBS_HELPER_NS="${PBS_NAMESPACE:-}"
+    fi
+    # The effective namespace is passed explicitly with --ns below.
+    # Unset the client's fallback so --ns '' really means the root
+    # namespace instead of silently using PBS_NAMESPACE.
+    unset PBS_NAMESPACE
+    local tool
+    for tool in proxmox-backup-client jq hostname; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "Error: $tool is not installed in this container." >&2
+            exit 1
+        fi
+    done
+}
+
+# Human-readable description of the effective namespace, for messages.
+pbs_helper_namespace_desc() {
+    if [ -n "${PBS_HELPER_NS:-}" ]; then
+        echo "namespace '$PBS_HELPER_NS'"
+    else
+        echo "the root namespace"
+    fi
+}
+
+# Fetch the snapshot list from PBS, validate its shape, sort it
+# chronologically and apply the backup-ID filter. Sets
+# PBS_HELPER_SNAPSHOTS_JSON (everything in the namespace),
+# PBS_HELPER_FILTERED_JSON and PBS_HELPER_FILTER_DESC. A client
+# failure exits with the client's exit code: it must never look like
+# "no backups".
+pbs_helper_fetch_snapshots() {
+    local -a list_cmd=(proxmox-backup-client snapshot list)
+    if [ -n "${PBS_HELPER_NS:-}" ]; then
+        list_cmd+=("--ns=$PBS_HELPER_NS")
+    fi
+    list_cmd+=(--output-format json)
+
+    local data rc
+    data="$("${list_cmd[@]}")"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "Error: 'proxmox-backup-client snapshot list' failed with exit code $rc" \
+            "for repository '${PBS_REPOSITORY:-unknown}' in $(pbs_helper_namespace_desc)." >&2
+        echo "Check the PBS endpoint, credentials and namespace; no snapshot list was retrieved." >&2
+        exit "$rc"
+    fi
+
+    # Validate before trusting: a malformed entry must be an error,
+    # not a silently truncated or mislabelled listing.
+    if ! PBS_HELPER_SNAPSHOTS_JSON="$(printf '%s' "$data" | jq -ce '
+        def clean_name:
+            type == "string" and length > 0
+            and all(explode[]; . >= 32 and . != 127);
+        def optional_string: . == null or type == "string";
+        def optional_size:
+            . == null or (type == "number" and . == floor and . >= 0);
+        if type != "array" then error("not an array")
+        elif all(.[];
+                type == "object"
+                and (.["backup-type"] | clean_name)
+                and (.["backup-id"] | clean_name)
+                and (.["backup-time"] | type == "number"
+                     and . == floor and . >= 0 and . <= 253402300799)
+                and (.size | optional_size)
+                and (.protected == null or (.protected | type == "boolean"))
+                and (.owner | optional_string)
+                and (.comment | optional_string)
+                and (.fingerprint | optional_string)
+                and (.verification == null
+                     or ((.verification | type == "object")
+                         and (.verification.state | optional_string)))
+                and (.files | type == "array")
+                and all(.files[];
+                    type == "object"
+                    and (.filename | clean_name)
+                    and (.size | optional_size)
+                    and (.["crypt-mode"] | optional_string)))
+            then sort_by([.["backup-time"], .["backup-type"], .["backup-id"]])
+            else error("unexpected snapshot shape")
+        end')"; then
+        echo "Error: unexpected output from 'proxmox-backup-client snapshot list';" \
+            "expected a JSON array of snapshots." >&2
+        exit 1
+    fi
+
+    if [ "${PBS_HELPER_ALL:-0}" -eq 1 ]; then
+        PBS_HELPER_FILTERED_JSON="$PBS_HELPER_SNAPSHOTS_JSON"
+        PBS_HELPER_FILTER_DESC="all backup IDs"
+    else
+        local backup_id="${PBS_HELPER_BACKUP_ID:-}"
+        if [ -z "$backup_id" ]; then
+            # The backup service creates snapshots under this
+            # container's hostname, so that is the default view.
+            backup_id="$(hostname)" || backup_id=""
+            if [ -z "$backup_id" ]; then
+                echo "Error: could not determine this container's hostname;" \
+                    "use --backup-id or --all." >&2
+                exit 1
+            fi
+        fi
+        PBS_HELPER_FILTER_DESC="backup ID '$backup_id'"
+        PBS_HELPER_FILTERED_JSON="$(printf '%s' "$PBS_HELPER_SNAPSHOTS_JSON" \
+            | jq -c --arg id "$backup_id" 'map(select(.["backup-id"] == $id))')"
+    fi
+}
+
+# Number of snapshots in the filtered list.
+pbs_helper_snapshot_count() {
+    printf '%s' "$PBS_HELPER_FILTERED_JSON" | jq 'length'
+}
+
+# Message for an empty filtered list, on stderr so stdout stays clean
+# for anything parsing the listing.
+pbs_helper_no_snapshots_message() {
+    echo "No backups found for $PBS_HELPER_FILTER_DESC in $(pbs_helper_namespace_desc)." >&2
+    if [ "${PBS_HELPER_ALL:-0}" -ne 1 ] && [ -z "${PBS_HELPER_BACKUP_ID:-}" ]; then
+        echo "Snapshots are filtered to this container's hostname by default;" \
+            "use --all or --backup-id ID to see snapshots made under another name." >&2
+    fi
+}
+
+# One line per filtered snapshot: "<type>/<id>/<timestamp>  <size>".
+pbs_helper_print_snapshots() {
+    printf '%s' "$PBS_HELPER_FILTERED_JSON" | jq -r "$PBS_HELPER_JQ_DEFS"'
+        .[] | "\(snapshot_path)  \((.size // 0) | human_size)"
+            + (if .protected then "  protected" else "" end)
+            + (if .verification.state then "  verify:\(.verification.state)" else "" end)'
+}
+
+# Every filtered snapshot with its archive files, grouped:
+#   host/pbs-client/2026-01-01T00:00:00Z:
+#           backups-data.pxar.didx
+#           catalog.pcat1.didx
+pbs_helper_print_snapshot_files() {
+    printf '%s' "$PBS_HELPER_FILTERED_JSON" | jq -r "$PBS_HELPER_JQ_DEFS"'
+        .[] | "\(snapshot_path):",
+            (if (.files | length) == 0 then "\t(no files)"
+             else (.files[] | "\t\(.filename)") end)'
+}
+
+# Numbered filtered snapshots for a selection menu, with sizes.
+pbs_helper_print_numbered_snapshots() {
+    printf '%s' "$PBS_HELPER_FILTERED_JSON" | jq -r "$PBS_HELPER_JQ_DEFS"'
+        to_entries[]
+        | "\(.key + 1). \(.value | snapshot_path)  \((.value.size // 0) | human_size)"'
+}
+
+# Trim surrounding whitespace from $1 and print the result.
+pbs_helper_trim() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
+
+# Read one line of input. $1 = prompt. Sets PBS_HELPER_INPUT to the
+# trimmed line. End of input with nothing read exits 1: a prompt must
+# never invent an answer. A final line without a trailing newline is
+# accepted.
+pbs_helper_read_line() {
+    local prompt="$1" line
+    if ! IFS= read -r -p "$prompt" line && [ -z "$line" ]; then
+        echo "Error: no input given (end of input); aborting." >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2034 # set for the calling helper
+    PBS_HELPER_INPUT="$(pbs_helper_trim "$line")"
+}
+
+# Read one line of input without trimming, for paths that may contain
+# leading or trailing spaces. $1 = prompt. Sets PBS_HELPER_INPUT.
+# End of input with nothing read exits 1.
+pbs_helper_read_line_raw() {
+    local prompt="$1" line
+    if ! IFS= read -r -p "$prompt" line && [ -z "$line" ]; then
+        echo "Error: no input given (end of input); aborting." >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2034 # set for the calling helper
+    PBS_HELPER_INPUT="${line%$'\r'}"
+}
+
+# Read a menu selection. $1 = number of choices, $2 = prompt.
+# Sets PBS_HELPER_SELECTED_INDEX (0-based). EOF, a non-number or an
+# out-of-range number exits 1: a menu must never guess. Leading zeros
+# are decimal (08 means 8), not octal.
+pbs_helper_select_from_list() {
+    local count="$1" prompt="$2" selection value
+    if ! IFS= read -r -p "$prompt" selection && [ -z "$selection" ]; then
+        echo "Error: no selection given (end of input); aborting." >&2
+        exit 1
+    fi
+    selection="$(pbs_helper_trim "$selection")"
+    if ! [[ "$selection" =~ ^[0-9]{1,9}$ ]]; then
+        echo "Invalid selection: '$selection' is not a number between 1 and $count." >&2
+        exit 1
+    fi
+    value=$((10#$selection))
+    if [ "$value" -lt 1 ] || [ "$value" -gt "$count" ]; then
+        echo "Invalid selection: '$selection' is not a number between 1 and $count." >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2034 # set for the calling helper
+    PBS_HELPER_SELECTED_INDEX=$((value - 1))
+}
+
+# Ask for confirmation. $1 = prompt. Returns 0 only for Enter, y or
+# yes (any case). EOF and every other answer, including "no", return
+# 1 so the caller aborts instead of proceeding.
+pbs_helper_confirm() {
+    local prompt="$1" answer
+    if ! IFS= read -r -p "$prompt" answer && [ -z "$answer" ]; then
+        echo "No confirmation given (end of input); aborting." >&2
+        return 1
+    fi
+    answer="$(pbs_helper_trim "$answer")"
+    case "${answer,,}" in
+        ""|y|yes) return 0 ;;
+        *)
+            echo "Cancelled." >&2
+            return 1
+            ;;
+    esac
+}
+
+# Select one snapshot by index. $1 = 0-based index, $2 = "filtered"
+# (default) or "all". Sets PBS_HELPER_SELECTED_SNAPSHOT_JSON and
+# PBS_HELPER_SELECTED_SNAPSHOT_PATH.
+pbs_helper_snapshot_at() {
+    local index="$1" source_json="$PBS_HELPER_FILTERED_JSON"
+    if [ "${2:-filtered}" = "all" ]; then
+        source_json="$PBS_HELPER_SNAPSHOTS_JSON"
+    fi
+    PBS_HELPER_SELECTED_SNAPSHOT_JSON="$(printf '%s' "$source_json" \
+        | jq -c --argjson index "$index" '.[$index]')"
+    PBS_HELPER_SELECTED_SNAPSHOT_PATH="$(printf '%s' "$PBS_HELPER_SELECTED_SNAPSHOT_JSON" \
+        | jq -r "$PBS_HELPER_JQ_DEFS"'snapshot_path')"
+}
+
+# Select one snapshot by its exact path, e.g.
+# host/pbs-client/2026-01-01T00:00:00Z, searching every snapshot in
+# the namespace regardless of the backup-ID filter. Exits 1 if there
+# is no such snapshot.
+pbs_helper_find_snapshot() {
+    local wanted="$1" matches count index
+    matches="$(printf '%s' "$PBS_HELPER_SNAPSHOTS_JSON" | jq -c \
+        --arg path "$wanted" "$PBS_HELPER_JQ_DEFS"'
+        [to_entries[] | select(.value | snapshot_path == $path) | .key]')"
+    count="$(printf '%s' "$matches" | jq 'length')"
+    if [ "$count" -eq 0 ]; then
+        echo "Error: no snapshot '$wanted' in $(pbs_helper_namespace_desc)." >&2
+        echo "Run list-all-backups --all to see the available snapshots." >&2
+        exit 1
+    fi
+    if [ "$count" -gt 1 ]; then
+        echo "Error: snapshot path '$wanted' matches $count snapshots; refusing to guess." >&2
+        exit 1
+    fi
+    index="$(printf '%s' "$matches" | jq -r '.[0]')"
+    pbs_helper_snapshot_at "$index" all
+}
+
+# Print the selected snapshot's archive files, one per line, grouped
+# under its path (same format as list-all-backup-files).
+pbs_helper_print_selected_snapshot_files() {
+    printf '%s' "$PBS_HELPER_SELECTED_SNAPSHOT_JSON" | jq -r "$PBS_HELPER_JQ_DEFS"'
+        "\(snapshot_path):",
+        (if (.files | length) == 0 then "\t(no files)"
+         else (.files[] | "\t\(.filename)") end)'
+}
+
+# Number of archive files in the selected snapshot.
+pbs_helper_selected_file_count() {
+    printf '%s' "$PBS_HELPER_SELECTED_SNAPSHOT_JSON" | jq '.files | length'
+}
+
+# Numbered archive files of the selected snapshot, with sizes, for a
+# selection menu. Filenames containing a newline cannot be shown or
+# selected unambiguously in a text menu, so refuse rather than risk
+# restoring the wrong file.
+pbs_helper_print_numbered_files() {
+    if printf '%s' "$PBS_HELPER_SELECTED_SNAPSHOT_JSON" \
+        | jq -e 'any(.files[]; .filename | contains("\n"))' >/dev/null; then
+        echo "Error: a filename in $PBS_HELPER_SELECTED_SNAPSHOT_PATH contains a newline;" \
+            "use proxmox-backup-client directly to restore from this snapshot." >&2
+        exit 1
+    fi
+    printf '%s' "$PBS_HELPER_SELECTED_SNAPSHOT_JSON" | jq -r "$PBS_HELPER_JQ_DEFS"'
+        .files | to_entries[]
+        | "\(.key + 1). \(.value.filename)  \((.value.size // 0) | human_size)"
+            + (if (.value.filename | test("^(catalog\\.|index\\.json|rsa-encrypted\\.key)"))
+               then "  (snapshot metadata, not normally restored directly)"
+               else "" end)'
+}
+
+# Filename of the selected snapshot's archive at 0-based index $1.
+pbs_helper_file_at() {
+    printf '%s' "$PBS_HELPER_SELECTED_SNAPSHOT_JSON" \
+        | jq -r --argjson index "$1" '.files[$index].filename'
+}
+
+# Succeed if the selected snapshot contains archive file $1.
+pbs_helper_snapshot_has_file() {
+    printf '%s' "$PBS_HELPER_SELECTED_SNAPSHOT_JSON" \
+        | jq -e --arg file "$1" 'any(.files[]; .filename == $file)' >/dev/null
+}
+
+# List the archive filenames in the selected snapshot, for error
+# messages about an unknown archive.
+pbs_helper_selected_filenames() {
+    printf '%s' "$PBS_HELPER_SELECTED_SNAPSHOT_JSON" | jq -r '.files[].filename'
+}

@@ -1,0 +1,118 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+
+# =============================================================================
+# pbs-helpers: list the helper commands available in this container.
+#
+# With no argument, prints every user-facing helper with a one-line
+# description, plus the internal libraries that are not commands.
+# With a helper name, prints that helper's full --help text.
+# =============================================================================
+
+usage() {
+    cat <<'EOF'
+Usage: pbs-helpers [HELPER]
+
+List the helper commands available inside the pbs-client container,
+with a one-line description of each. With a HELPER name, show that
+helper's full help text instead (the same as running HELPER --help).
+
+Options:
+  -h, --help         Show this help and exit.
+
+Examples:
+  pbs-helpers
+  pbs-helpers restore-backup
+
+Run inside the container, e.g.: docker exec -it pbs-client pbs-helpers
+EOF
+}
+
+# User-facing helpers, in the order a new user is likely to need them.
+helpers=(
+    backupnow
+    lastbackup
+    list-all-backups
+    list-all-backup-files
+    list-backup-files
+    restore-backup
+    pbs-helpers
+    send-mail-notification
+    helper-common-functions
+    logger_function
+    cron-validation-functions
+)
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+esac
+if [ "$#" -eq 1 ]; then
+    case "$1" in
+        -*)
+            echo "Error: unknown option: $1" >&2
+            echo >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+    # Only known helpers may be named, so this can never be used to
+    # run an arbitrary command. The file beside this script (or the
+    # installed copy) is used, never whatever PATH happens to find.
+    for helper in "${helpers[@]}"; do
+        if [ "$1" = "$helper" ]; then
+            if [ "$helper" = "pbs-helpers" ]; then
+                usage
+                exit 0
+            fi
+            helper_path="$(dirname "${BASH_SOURCE[0]}")/$helper"
+            [ -f "$helper_path" ] || helper_path="/usr/local/sbin/$helper"
+            if [ ! -f "$helper_path" ]; then
+                echo "Error: helper '$helper' was not found." >&2
+                exit 1
+            fi
+            exec bash "$helper_path" --help
+        fi
+    done
+    echo "Error: unknown helper '$1'." >&2
+    echo "Run pbs-helpers with no arguments for the list of helpers." >&2
+    exit 2
+elif [ "$#" -ne 0 ]; then
+    echo "Error: pbs-helpers takes at most one argument." >&2
+    echo >&2
+    usage >&2
+    exit 2
+fi
+
+cat <<'EOF'
+Helper commands available in this container.
+Run any of them with --help for a full description, options and examples.
+
+Backup and restore:
+  backupnow              Run a backup immediately instead of waiting for cron.
+  restore-backup         Restore one archive file from a backup snapshot,
+                         interactively or from arguments.
+
+Inspecting backups on the Proxmox Backup Server:
+  list-all-backups       List backup snapshots, oldest first, with sizes.
+  list-all-backup-files  List the archive files in every backup snapshot.
+  list-backup-files      List the archive files in one backup snapshot.
+
+Status and information:
+  lastbackup             Show when the last successful backup finished.
+  pbs-helpers            This list. pbs-helpers HELPER shows HELPER's help.
+
+Internal, not normally run by hand:
+  send-mail-notification Queue a backup success/failure email (called by
+                         the backup service).
+
+The snapshot helpers show only this container's hostname's snapshots
+by default; use --all or --backup-id ID for snapshots made under
+another name, and --ns NS for another namespace. Each helper's
+--help explains this in full.
+
+Internal libraries (sourced by the helpers and services, not commands):
+  helper-common-functions, logger_function, cron-validation-functions
+EOF

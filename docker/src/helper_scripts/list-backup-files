@@ -2,79 +2,111 @@
 # shellcheck shell=bash
 
 # =============================================================================
-# List backup files interactively for a single backup script
-# Displays all container associated backup files on the proxmox backup server
-# for the user selected backup.
-# e.g.
+# list-backup-files: list the archive files in one backup snapshot.
 #
-# root@pbs-client:/# list-backup-files 
-# Select a backup time:
-# 1. 2026-02-21T19:43:09Z
-# 2. 2026-02-21T19:44:00Z
-# 3. 2026-02-21T19:44:59Z
-#
-# Enter the number of the backup you want to select: 1
-# host/pbs-client/2026-02-21T19:43:09Z:
-#         backups-test1.pxar.didx
-#         catalog.pcat1.didx
-#         rsa-encrypted.key.blob
-#         index.json.blob
-#
-# Must be run within the container. i.e. start a terminal in the container:
-#        docker exec -it container_name bash
+# With no argument a menu of snapshots is shown to choose from; with a
+# snapshot path argument (as printed by list-all-backups) it runs
+# non-interactively. By default the menu only contains snapshots for
+# this container's hostname; use --all or --backup-id for snapshots
+# made under another name. Run with --help for full usage.
 # =============================================================================
 
-source /etc/s6-overlay/s6-rc.d/setup_check/run_include
+usage() {
+    cat <<'EOF'
+Usage: list-backup-files [--all | --backup-id ID] [--ns NS] [SNAPSHOT]
 
-# Build the command to list snapshots, potentially including namespace if set
-LISTCMD="proxmox-backup-client snapshot list"
-if [ -n "$PBS_DATASTORE_NS" ]; then
-    LISTCMD+=" --ns ${PBS_DATASTORE_NS}"
-fi
-LISTCMD+=" --output-format json"
+List the archive files contained in one backup snapshot, for example
+to check what restore-backup can restore from it:
 
-# Execute the snapshot list command and get host name
-data=$(${LISTCMD})
-host_name=$(hostname)
+    host/pbs-client/2026-01-01T00:00:00Z:
+            backups-data.pxar.didx
+            catalog.pcat1.didx
+            index.json.blob
 
-# Extract unique backup times for the current host from the JSON data
-# This uses jq to filter backups by host ID, convert timestamps, and sort/uniq them
-backup_times=($(echo "$data" | jq -r --arg host "$host_name" '
-    .[] |
-    select(.["backup-id"] == $host) |
-    .["backup-time"] | tonumber | strftime("%Y-%m-%dT%H:%M:%SZ")' | 
-    sort | uniq))
+With no SNAPSHOT argument, a numbered menu of snapshots is shown and
+you choose one; end of input or an invalid choice aborts without
+listing anything. With a SNAPSHOT argument (type/backup-id/timestamp,
+as printed by list-all-backups) there is no menu, which makes the
+command usable from scripts. A SNAPSHOT argument is looked up among
+all backup IDs in the namespace, so it cannot be combined with --all
+or --backup-id.
 
-# Display numbered list of backup times for selection
-echo "Select a backup time:"
-for ((i=0; i<${#backup_times[@]}; i++)); do
-    echo "$((i+1)). ${backup_times[i]}"
-done
+By default the menu only contains snapshots whose backup ID is this
+container's hostname, because that is the ID the scheduled backup
+creates. The namespace is PBS_DATASTORE_NS unless --ns is given. If
+PBS_BACKUP_CMD_APPEND_EXTRA_OPTS sets --backup-id or --ns for the
+scheduled backup, pass the same values here.
 
-# Prompt to select a backup time
-read -p "Enter the number of the backup you want to select: " selection
+Options:
+  --all              Show snapshots for every backup ID in the namespace,
+                     not just this container's hostname.
+  --backup-id ID     Show snapshots for backup ID ID instead of this
+                     container's hostname. Use this after recreating the
+                     container under a new hostname, or to restore a
+                     backup made by another host.
+  --ns NS            Look in namespace NS instead of PBS_DATASTORE_NS.
+                     Use --ns '' for the root namespace.
+  -h, --help         Show this help and exit. Nothing is contacted.
 
-# Validate user input - ensure selection is a valid number within range
-if [[ $selection =~ ^[0-9]+$ && $selection -ge 1 && $selection -le ${#backup_times[@]} ]]; then
-    # Store selected backup time in a variable
-    selected_backup_time="${backup_times[$((selection-1))]}"
+Examples:
+  list-backup-files
+  list-backup-files --all
+  list-backup-files host/pbs-client/2026-01-01T00:00:00Z
+
+Environment:
+  PBS_DATASTORE_NS   Namespace to look in (overridden by --ns).
+  The repository and credentials come from the container configuration
+  (PBS_ENDPOINT, PBS_DATASTORE, PBS_USER/PBS_PASSWORD or the API key
+  variables), exactly as for the scheduled backup.
+
+Exit status is 0 on success. It is 1 if no snapshots match (so the
+menu cannot be shown), if the named snapshot does not exist, or if
+the menu selection is invalid or end of input is reached. It is
+non-zero if PBS cannot be reached or rejects the request, so an
+empty listing can never be mistaken for a failed one.
+
+Run inside the container, e.g.: docker exec -it pbs-client bash
+See also: pbs-helpers, list-all-backups, list-all-backup-files,
+restore-backup.
+EOF
+}
+
+# Shared snapshot-list, filtering and menu logic. The library sits
+# beside this script both in the repo and in /usr/local/sbin in the
+# image; PBS_CLIENT_HELPER_COMMON overrides the path for tests.
+if [ -n "${PBS_CLIENT_HELPER_COMMON:-}" ]; then
+    _helper_common="$PBS_CLIENT_HELPER_COMMON"
 else
-    echo "Invalid selection."
-    exit 1
+    _helper_common="$(dirname "${BASH_SOURCE[0]}")/helper-common-functions"
+    [ -f "$_helper_common" ] || _helper_common="/usr/local/sbin/helper-common-functions"
 fi
+# shellcheck source=/dev/null
+source "$_helper_common" || { echo "Error: cannot load helper-common-functions." >&2; exit 1; }
 
-# Display the files for the selected backup with their paths
-echo "$data" | jq -r --arg host "$host_name" --arg timestamp "$selected_backup_time" '
-    .[] |
-    select(.["backup-id"] == $host and (.["backup-time"] | tonumber | strftime("%Y-%m-%dT%H:%M:%SZ")) == $timestamp) |
-    "\(.["backup-type"])/\($host)/\($timestamp): \(.files[].filename)"' | 
-    awk -F ': ' '
-        {
-            filenames[$1] = filenames[$1] ? filenames[$1] "\n\t" $2 : "\t" $2
-        }
-        END {
-            for (ts in filenames) {
-                print ts ":"
-                print filenames[ts]
-            }
-        }'
+pbs_helper_parse_options usage 0 "$@"
+if [ "${#PBS_HELPER_POSITIONALS[@]}" -gt 1 ]; then
+    pbs_helper_usage_error usage "expected at most one SNAPSHOT argument."
+fi
+if [ "${#PBS_HELPER_POSITIONALS[@]}" -eq 1 ] \
+    && { [ "$PBS_HELPER_ALL" -eq 1 ] || [ -n "$PBS_HELPER_BACKUP_ID" ]; }; then
+    pbs_helper_usage_error usage \
+        "a SNAPSHOT argument cannot be combined with --all or --backup-id."
+fi
+pbs_helper_load_config
+pbs_helper_fetch_snapshots
+
+if [ "${#PBS_HELPER_POSITIONALS[@]}" -eq 1 ]; then
+    pbs_helper_find_snapshot "${PBS_HELPER_POSITIONALS[0]}"
+else
+    count="$(pbs_helper_snapshot_count)"
+    if [ "$count" -eq 0 ]; then
+        pbs_helper_no_snapshots_message
+        exit 1
+    fi
+    echo "Select a backup snapshot:"
+    pbs_helper_print_numbered_snapshots
+    pbs_helper_select_from_list "$count" \
+        "Enter the number of the snapshot you want to list: "
+    pbs_helper_snapshot_at "$PBS_HELPER_SELECTED_INDEX"
+fi
+pbs_helper_print_selected_snapshot_files

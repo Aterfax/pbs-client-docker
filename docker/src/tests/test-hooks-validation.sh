@@ -3,8 +3,10 @@
 # Load the Cron validation functions.
 script_dir=$(dirname "${BASH_SOURCE[0]}")
 
-source $script_dir/../s6-services/backup/hooks_include
-source $script_dir/../helper_scripts/hooks-validation-functions
+# shellcheck source=/dev/null
+source "$script_dir/../s6-services/backup/hooks_include"
+# shellcheck source=/dev/null
+source "$script_dir/hooks-validation-functions"
 
 create_tmp() {
     mktemp -d
