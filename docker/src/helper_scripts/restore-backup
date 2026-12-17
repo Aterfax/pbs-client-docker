@@ -2,182 +2,520 @@
 # shellcheck shell=bash
 
 # =============================================================================
-# Interactive backup restoration script.
-# Allows user to interactively select and restore a particular backup and file 
-# from the container associated backup files on the proxmox backup server
-# e.g.
-
-# root@pbs-client:/# restore-backup 
-# Select a backup time:
-# 1. 2026-02-21T19:43:09Z
-# 2. 2026-02-21T19:44:00Z
-# 3. 2026-02-21T19:44:59Z
-
-# Enter the number of the backup you want to select: 1
-# Select a file to restore:
-# 1. backups-test1.pxar.didx
-# 2. catalog.pcat1.didx
-# 3. rsa-encrypted.key.blob
-# 4. index.json.blob
-
-# Enter the number of the file you want to restore: 1
-# Select the directory to restore to:
-# 1. /backups/test1
-# 2. /backups/test2
-# 3. /backups/test3
-
-# Selected backup details:
-# Backup Type: host
-# Backup Time: 2026-02-21T19:43:09Z
-# Backup Host: pbs-client
-# Selected File: backups-test1.pxar.didx
-# Selected Restore Path: /backups/test1/
-
-# Are these details correct? Press Enter to continue or Ctrl+C to cancel...
-
-# Restore command:
-# proxmox-backup-client restore host/pbs-client/2026-02-21T19:43:09Z backups-test1.pxar.didx /backups/test1/ --ns test
-# Is this restore command correct? Press Enter to continue or Ctrl+C to cancel...
-# Using default encryption key..    
-# Fingerprint: 1e:56:21:68:21:69:3d:4e 
+# restore-backup: restore one archive file from a backup snapshot.
 #
-# Must be run within the container. i.e. start a terminal in the container:
-#        docker exec -it container_name bash
+# Interactive by default: choose a snapshot, an archive file in it and
+# a target, then confirm. Snapshot, archive and target may also be
+# given as arguments (with --yes to skip the confirmation) for
+# non-interactive use. By default the snapshot menu only contains
+# snapshots for this container's hostname; use --all or --backup-id
+# for snapshots made under another name, for example when restoring
+# onto a replacement host. Run with --help for full usage.
+#
+# Confirmation requires Enter, y or yes. End of input, "no" and every
+# other answer abort before anything is restored.
 # =============================================================================
 
-source /etc/s6-overlay/s6-rc.d/setup_check/run_include
+# shellcheck disable=SC2317 # called via pbs_helper_parse_options
+usage() {
+    cat <<'EOF'
+Usage: restore-backup [--all | --backup-id ID] [--ns NS] [--yes]
+                      [--allow-existing-dirs] [--overwrite]
+                      [--pattern GLOB]... [SNAPSHOT [ARCHIVE [TARGET]]]
 
-# Function to list directories under supplied path
-list_directories() {
-    local path="$1"
-    local dirs=()
-    while IFS= read -r -d '' dir; do
-        dirs+=("$dir")
-    done < <(find "$path" -mindepth 1 -maxdepth 1 -type d -print0)
-    printf '%s\n' "${dirs[@]}"
+Restore one archive file from a backup snapshot on the Proxmox
+Backup Server.
+
+With no arguments this is interactive: choose a snapshot from a
+menu, choose an archive file in it, choose where to restore to, then
+confirm the exact command that will run. Giving SNAPSHOT, ARCHIVE
+and TARGET as arguments skips the corresponding menus; with all
+three and --yes it runs without prompting, for use from scripts.
+SNAPSHOT is type/backup-id/timestamp as printed by list-all-backups,
+and ARCHIVE is a filename in that snapshot as printed by
+list-backup-files. A SNAPSHOT argument is looked up among all backup
+IDs in the namespace, so it cannot be combined with --all or
+--backup-id.
+
+By default the snapshot menu only contains snapshots whose backup ID
+is this container's hostname, because that is the ID the scheduled
+backup creates. Use --all or --backup-id after recreating the
+container under a new hostname, or to restore another host's backup.
+The namespace is PBS_DATASTORE_NS unless --ns is given. If
+PBS_BACKUP_CMD_APPEND_EXTRA_OPTS sets --backup-id or --ns for the
+scheduled backup, pass the same values here.
+
+TARGET depends on the archive type:
+  * Directory archives (.pxar.didx) are extracted into TARGET, which
+    is a directory. Interactively you can pick a directory under
+    /backups or enter any absolute path; a missing target directory
+    is created after confirmation. Note /backups is often mounted
+    read-only, in which case restore to a writable path instead.
+  * Other archives (index.json.blob, rsa-encrypted.key.blob,
+    catalog.pcat1.didx, .img.fidx, ...) are restored to TARGET as a
+    file. If TARGET is an existing directory (or ends with /), the
+    file is placed inside it under the archive name without its
+    server-side suffix: index.json.blob becomes index.json,
+    catalog.pcat1.didx becomes catalog.pcat1, drive.img.fidx becomes
+    drive.img. An existing target file is refused unless --overwrite
+    is given.
+A relative TARGET given as an argument is taken relative to the
+current directory; the confirmation screen shows the absolute path.
+Restoring into a directory that already exists passes
+--allow-existing-dirs true to the PBS client automatically, since
+choosing an existing directory implies its subdirectories may exist.
+Restoring over existing files inside it still fails in the PBS
+client unless --overwrite is given. The catalog, index and key
+files are snapshot metadata and are not normally restored directly.
+
+SNAPSHOT and ARCHIVE are validated against the snapshot list before
+restoring, so the credentials need permission to list snapshots in
+the namespace as well as to restore.
+
+Confirmation requires Enter, y or yes; end of input, "no" and every
+other answer abort before anything is restored.
+
+Options:
+  --all              Show snapshots for every backup ID in the namespace,
+                     not just this container's hostname.
+  --backup-id ID     Show snapshots for backup ID ID instead of this
+                     container's hostname.
+  --ns NS            Look in namespace NS instead of PBS_DATASTORE_NS.
+                     Use --ns '' for the root namespace.
+  --yes              Skip the final confirmation. Menus for any of
+                     SNAPSHOT, ARCHIVE or TARGET not given as arguments
+                     are still shown.
+  --allow-existing-dirs
+                     Pass --allow-existing-dirs true to the PBS client:
+                     do not fail if directories in the target already
+                     exist. Directory archives only.
+  --overwrite        Pass --overwrite true to the PBS client: replace
+                     existing files in the target.
+  --pattern GLOB     Pass --pattern GLOB to the PBS client: restore only
+                     paths in a directory archive matching GLOB, e.g.
+                     --pattern 'etc/**/*.conf'. May be repeated.
+                     Directory archives only.
+  -h, --help         Show this help and exit. Nothing is contacted.
+
+Examples:
+  restore-backup
+  restore-backup --all
+  restore-backup --backup-id old-hostname
+  restore-backup host/pbs-client/2026-01-01T00:00:00Z \
+      backups-data.pxar.didx /tmp/restored-data
+  restore-backup --yes host/pbs-client/2026-01-01T00:00:00Z \
+      backups-data.pxar.didx /tmp/restored-data
+
+Environment:
+  PBS_DATASTORE_NS   Namespace to look in (overridden by --ns).
+  PBS_RESTORE_CMD_APPEND_EXTRA_OPTS
+                     Extra options appended to the restore command,
+                     word-split on spaces; quoting is not honoured.
+                     They are appended last, so they can override the
+                     namespace and options shown on the confirmation
+                     screen. Do not put secrets in it: the command is
+                     echoed before confirmation.
+  The repository and credentials come from the container configuration
+  (PBS_ENDPOINT, PBS_DATASTORE, PBS_USER/PBS_PASSWORD or the API key
+  variables, PBS_ENCRYPTION_PASSWORD), exactly as for the scheduled
+  backup.
+
+Exit status is the PBS client's exit status on a restore, 1 if the
+restore is aborted or the selection is invalid, and 2 for usage
+errors.
+
+Run inside the container, e.g.: docker exec -it pbs-client bash
+See also: pbs-helpers, list-all-backups, list-backup-files.
+EOF
 }
 
-# Build the command to list snapshots, potentially including namespace if set
-LISTCMD="proxmox-backup-client snapshot list"
-if [ -n "$PBS_DATASTORE_NS" ]; then
-    LISTCMD+=" --ns ${PBS_DATASTORE_NS}"
-fi
-LISTCMD+=" --output-format json"
-
-# Execute the snapshot list command and get host name
-data=$(${LISTCMD})
-host_name=$(hostname)
-
-# Extract unique backup times for the current host from the JSON data
-backup_times=($(echo "$data" | jq -r --arg host "$host_name" '
-    .[] |
-    select(.["backup-id"] == $host) |
-    .["backup-time"] | tonumber | strftime("%Y-%m-%dT%H:%M:%SZ")' | 
-    sort | uniq))
-
-# Display numbered list of backup times for selection
-echo "Select a backup time:"
-for ((i=0; i<${#backup_times[@]}; i++)); do
-    echo "$((i+1)). ${backup_times[i]}"
-done
-
-# Prompt to select a backup time
-read -p "Enter the number of the backup you want to select: " selection
-
-# Validate user input - ensure selection is a valid number within range
-if [[ $selection =~ ^[0-9]+$ && $selection -ge 1 && $selection -le ${#backup_times[@]} ]]; then
-    selected_backup_time="${backup_times[$((selection-1))]}"
+# Shared snapshot-list, filtering and menu logic. The library sits
+# beside this script both in the repo and in /usr/local/sbin in the
+# image; PBS_CLIENT_HELPER_COMMON overrides the path for tests.
+if [ -n "${PBS_CLIENT_HELPER_COMMON:-}" ]; then
+    _helper_common="$PBS_CLIENT_HELPER_COMMON"
 else
-    echo "Invalid selection."
-    exit 1
+    _helper_common="$(dirname "${BASH_SOURCE[0]}")/helper-common-functions"
+    [ -f "$_helper_common" ] || _helper_common="/usr/local/sbin/helper-common-functions"
 fi
+# shellcheck source=/dev/null
+source "$_helper_common" || { echo "Error: cannot load helper-common-functions." >&2; exit 1; }
 
-# Filter the data for the selected backup timestamp
-selected_backup_data=$(echo "$data" | jq -r --arg host "$host_name" --arg timestamp "$selected_backup_time" '
-    .[] |
-    select(.["backup-id"] == $host and (.["backup-time"] | tonumber | strftime("%Y-%m-%dT%H:%M:%SZ")) == $timestamp)')
-
-# Extract backup type and ID from the selected backup data
-selected_backup_type=$(echo "$selected_backup_data" | jq -r '.["backup-type"]')
-selected_backup_id=$(echo "$selected_backup_data" | jq -r '.["backup-id"]')
-
-# Extract file list for the selected backup
-file_list=$(echo "$selected_backup_data" | jq -r '.files[].filename')
-
-# Display numbered list of files for selection
-echo "Select a file to restore:"
-IFS=$'\n' read -r -d '' -a files <<<"$file_list"
-for ((i=0; i<${#files[@]}; i++)); do
-    echo "$((i+1)). ${files[i]}"
+# Defaults, overwritten by the option parser; declared here so the
+# variables this script reads are visible in one place.
+PBS_HELPER_YES=0
+PBS_HELPER_ALLOW_EXISTING_DIRS=0
+PBS_HELPER_OVERWRITE=0
+PBS_HELPER_PATTERNS=()
+pbs_helper_parse_options usage 1 "$@"
+if [ "${#PBS_HELPER_POSITIONALS[@]}" -gt 3 ]; then
+    pbs_helper_usage_error usage "expected at most SNAPSHOT, ARCHIVE and TARGET arguments."
+fi
+if [ "${#PBS_HELPER_POSITIONALS[@]}" -ge 1 ] \
+    && { [ "$PBS_HELPER_ALL" -eq 1 ] || [ -n "$PBS_HELPER_BACKUP_ID" ]; }; then
+    pbs_helper_usage_error usage \
+        "a SNAPSHOT argument cannot be combined with --all or --backup-id."
+fi
+# Validate what can be validated from the arguments alone before
+# contacting PBS: dash-leading positionals would be parsed as options
+# by the client, and --pattern/--allow-existing-dirs misuse should
+# not need a snapshot list to diagnose.
+for positional in "${PBS_HELPER_POSITIONALS[@]}"; do
+    case "$positional" in
+        -)
+            # Handled with a specific message once the target is known,
+            # unless it is the snapshot or archive, where it is invalid.
+            ;;
+        -*)
+            pbs_helper_usage_error usage \
+                "argument '$positional' starts with -; snapshot, archive and target must not (use ./ or an absolute path for a target)."
+            ;;
+    esac
 done
+if [ "${#PBS_HELPER_POSITIONALS[@]}" -ge 2 ]; then
+    case "${PBS_HELPER_POSITIONALS[1]}" in
+        *.pxar.didx|*.mpxar.didx|*.ppxar.didx) ;;
+        *)
+            if [ "${#PBS_HELPER_PATTERNS[@]}" -gt 0 ]; then
+                pbs_helper_usage_error usage \
+                    "--pattern only applies to directory (.pxar) archives."
+            fi
+            if [ "$PBS_HELPER_ALLOW_EXISTING_DIRS" -eq 1 ]; then
+                pbs_helper_usage_error usage \
+                    "--allow-existing-dirs only applies to directory (.pxar) archives."
+            fi
+            ;;
+    esac
+fi
+pbs_helper_load_config
+pbs_helper_fetch_snapshots
 
-# Prompt to select a file to restore
-read -p "Enter the number of the file you want to restore: " file_selection
-
-# Validate user input for file selection
-if [[ $file_selection =~ ^[0-9]+$ && $file_selection -ge 1 && $file_selection -le ${#files[@]} ]]; then
-    selected_file="${files[$((file_selection-1))]}"
+# --- Choose the snapshot -------------------------------------------------
+if [ "${#PBS_HELPER_POSITIONALS[@]}" -ge 1 ]; then
+    pbs_helper_find_snapshot "${PBS_HELPER_POSITIONALS[0]}"
 else
-    echo "Invalid selection."
+    count="$(pbs_helper_snapshot_count)"
+    if [ "$count" -eq 0 ]; then
+        pbs_helper_no_snapshots_message
+        exit 1
+    fi
+    echo "Select a backup snapshot:"
+    pbs_helper_print_numbered_snapshots
+    pbs_helper_select_from_list "$count" \
+        "Enter the number of the snapshot you want to restore from: "
+    pbs_helper_snapshot_at "$PBS_HELPER_SELECTED_INDEX"
+fi
+snapshot_path="$PBS_HELPER_SELECTED_SNAPSHOT_PATH"
+case "$snapshot_path" in
+    -*)
+        echo "Error: snapshot path '$snapshot_path' starts with - and cannot" \
+            "be passed safely; use proxmox-backup-client directly." >&2
+        exit 1
+        ;;
+esac
+
+# --- Choose the archive file ---------------------------------------------
+if [ "${#PBS_HELPER_POSITIONALS[@]}" -ge 2 ]; then
+    archive="${PBS_HELPER_POSITIONALS[1]}"
+    if ! pbs_helper_snapshot_has_file "$archive"; then
+        echo "Error: snapshot $snapshot_path has no archive file '$archive'." >&2
+        echo "Available archive files:" >&2
+        pbs_helper_selected_filenames | sed 's/^/    /' >&2
+        exit 1
+    fi
+else
+    count="$(pbs_helper_selected_file_count)"
+    if [ "$count" -eq 0 ]; then
+        echo "Error: snapshot $snapshot_path contains no archive files." >&2
+        exit 1
+    fi
+    echo "Select a file to restore:"
+    pbs_helper_print_numbered_files
+    pbs_helper_select_from_list "$count" \
+        "Enter the number of the file you want to restore: "
+    archive="$(pbs_helper_file_at "$PBS_HELPER_SELECTED_INDEX")"
+fi
+
+case "$archive" in
+    -*)
+        echo "Error: archive name '$archive' starts with - and cannot" \
+            "be passed safely; use proxmox-backup-client directly." >&2
+        exit 1
+        ;;
+esac
+
+# Directory archives are extracted into a target directory; every
+# other archive is restored to a target file path.
+case "$archive" in
+    *.pxar.didx|*.mpxar.didx|*.ppxar.didx) archive_kind="directory" ;;
+    *) archive_kind="file" ;;
+esac
+if [ "$archive_kind" != "directory" ] && [ "${#PBS_HELPER_PATTERNS[@]}" -gt 0 ]; then
+    pbs_helper_usage_error usage "--pattern only applies to directory (.pxar) archives."
+fi
+if [ "$archive_kind" != "directory" ] && [ "$PBS_HELPER_ALLOW_EXISTING_DIRS" -eq 1 ]; then
+    pbs_helper_usage_error usage \
+        "--allow-existing-dirs only applies to directory (.pxar) archives."
+fi
+
+# --- Choose the target ----------------------------------------------------
+backups_dir="${PBS_CLIENT_BACKUPS_DIR:-/backups}"
+if [ "${#PBS_HELPER_POSITIONALS[@]}" -ge 3 ]; then
+    target="${PBS_HELPER_POSITIONALS[2]}"
+elif [ "$archive_kind" = "directory" ]; then
+    # Offer the same directories the backup service backs up: the
+    # non-hidden subdirectories of /backups, symlinks included.
+    restore_dirs=()
+    for dir in "$backups_dir"/*; do
+        [ -d "$dir" ] && restore_dirs+=("$dir")
+    done
+    if [ "${#restore_dirs[@]}" -gt 0 ]; then
+        echo "Select the directory to restore to:"
+        for ((i = 0; i < ${#restore_dirs[@]}; i++)); do
+            echo "$((i + 1)). ${restore_dirs[i]}"
+        done
+        echo "Or enter an absolute path to restore to instead."
+        pbs_helper_read_line_raw "Enter a number or an absolute path: "
+        trimmed_input="$(pbs_helper_trim "$PBS_HELPER_INPUT")"
+        if [[ "$trimmed_input" =~ ^[0-9]{1,9}$ ]]; then
+            value=$((10#$trimmed_input))
+            if [ "$value" -lt 1 ] || [ "$value" -gt "${#restore_dirs[@]}" ]; then
+                echo "Invalid selection: '$trimmed_input' is not a number" \
+                    "between 1 and ${#restore_dirs[@]}." >&2
+                exit 1
+            fi
+            target="${restore_dirs[$((value - 1))]}"
+        elif [[ "$PBS_HELPER_INPUT" == /* ]]; then
+            target="$PBS_HELPER_INPUT"
+        else
+            echo "Invalid selection: enter a number between 1 and" \
+                "${#restore_dirs[@]}, or an absolute path." >&2
+            exit 1
+        fi
+    else
+        echo "There are no directories under $backups_dir to restore to."
+        pbs_helper_read_line_raw "Enter an absolute path to restore to: "
+        target="$PBS_HELPER_INPUT"
+        if [[ "$target" != /* ]]; then
+            echo "Invalid target: '$target' is not an absolute path." >&2
+            exit 1
+        fi
+    fi
+else
+    pbs_helper_read_line_raw \
+        "Enter the file path to restore to (or an existing directory to place it in): "
+    target="$PBS_HELPER_INPUT"
+fi
+
+# --- Validate and resolve the target --------------------------------------
+if [ -z "$target" ] || [ "$target" = "-" ]; then
+    echo "Error: restoring to standard output is not supported by this helper;" \
+        "use proxmox-backup-client restore directly for that." >&2
+    exit 1
+fi
+case "$target" in
+    -*)
+        echo "Error: restore target '$target' starts with -;" \
+            "use ./$target or an absolute path." >&2
+        exit 1
+        ;;
+esac
+# Relative targets are made absolute so the confirmation screen shows
+# exactly where the restore will land.
+case "$target" in
+    /*) ;;
+    *) target="$PWD/$target" ;;
+esac
+
+# Nearest existing ancestor of $1, for writability checks on a target
+# that does not exist yet.
+existing_ancestor() {
+    local path="$1"
+    while [ ! -e "$path" ] && [ ! -L "$path" ]; do
+        case "$path" in
+            */*) path="${path%/*}"; [ -n "$path" ] || path="/" ;;
+            *) path="." ;;
+        esac
+    done
+    printf '%s' "$path"
+}
+
+create_dir=""
+probe_dir=""
+auto_allow_existing_dirs=0
+target_nonempty=0
+if [ "$archive_kind" = "directory" ]; then
+    final_target="$target"
+    if [ -L "$final_target" ] && [ ! -e "$final_target" ]; then
+        echo "Error: restore target '$final_target' is a dangling symlink." >&2
+        exit 1
+    fi
+    if [ -e "$final_target" ] && [ ! -d "$final_target" ]; then
+        echo "Error: restore target '$final_target' exists and is not a directory." >&2
+        exit 1
+    fi
+    if [ -d "$final_target" ]; then
+        if [ ! -w "$final_target" ]; then
+            echo "Error: restore target directory '$final_target' is not writable." >&2
+            echo "Directories under $backups_dir are often mounted read-only;" \
+                "restore to a writable path instead." >&2
+            exit 1
+        fi
+        # Probed for real after confirmation, so cancelling leaves no
+        # trace; choosing an existing directory implies existing
+        # subdirectories are acceptable to the client.
+        probe_dir="$final_target"
+        auto_allow_existing_dirs=1
+        if [ -n "$(ls -A "$final_target" 2>/dev/null)" ]; then
+            target_nonempty=1
+        fi
+    else
+        ancestor="$(existing_ancestor "$final_target")"
+        if [ ! -d "$ancestor" ] || [ ! -w "$ancestor" ]; then
+            echo "Error: cannot create restore target '$final_target':" \
+                "'$ancestor' is not a writable directory." >&2
+            exit 1
+        fi
+        create_dir="$final_target"
+    fi
+else
+    # A directory target means "place the file inside it", under the
+    # archive name without its server-side suffix. The derived name
+    # must stay inside that directory, so an archive name containing
+    # a slash is refused rather than followed.
+    stripped_archive="${archive%.blob}"
+    stripped_archive="${stripped_archive%.didx}"
+    stripped_archive="${stripped_archive%.fidx}"
+    if [ -d "$target" ] || [[ "$target" == */ ]]; then
+        case "$stripped_archive" in
+            */*|""|.|..)
+                echo "Error: archive name '$archive' cannot be used as a" \
+                    "filename inside '$target'; give an explicit target file path." >&2
+                exit 1
+                ;;
+        esac
+    fi
+    if [ -d "$target" ]; then
+        final_target="${target%/}/$stripped_archive"
+    elif [[ "$target" == */ ]]; then
+        final_target="${target}$stripped_archive"
+    else
+        final_target="$target"
+    fi
+    if [ -d "$final_target" ]; then
+        echo "Error: restore target '$final_target' is a directory." >&2
+        exit 1
+    fi
+    if { [ -e "$final_target" ] || [ -L "$final_target" ]; } \
+        && [ "$PBS_HELPER_OVERWRITE" -ne 1 ]; then
+        echo "Error: restore target file '$final_target' already exists;" \
+            "choose another path or pass --overwrite." >&2
+        exit 1
+    fi
+    parent_dir="$(dirname -- "$final_target")"
+    if [ ! -d "$parent_dir" ]; then
+        ancestor="$(existing_ancestor "$parent_dir")"
+        if [ ! -d "$ancestor" ] || [ ! -w "$ancestor" ]; then
+            echo "Error: cannot create directory '$parent_dir' for the restore target:" \
+                "'$ancestor' is not a writable directory." >&2
+            exit 1
+        fi
+        create_dir="$parent_dir"
+    elif [ ! -w "$parent_dir" ]; then
+        echo "Error: restore target directory '$parent_dir' is not writable." >&2
+        exit 1
+    fi
+fi
+
+# Refuse the container root however it is spelled (/, //, /., a
+# symlink to /, ...): canonicalise before comparing.
+canonical_target="$(realpath -m -- "$final_target" 2>/dev/null || echo "$final_target")"
+if [ "$canonical_target" = "/" ]; then
+    echo "Error: refusing to restore over the container root directory /;" \
+        "choose a subdirectory instead." >&2
     exit 1
 fi
 
-# List directories under /backups for restore destination
-echo "Select the directory to restore to:"
-directories=$(list_directories /backups)
-
-# Display numbered list of directories for selection
-IFS=$'\n' read -r -d '' -a dirs <<<"$directories"
-for ((i=0; i<${#dirs[@]}; i++)); do
-    echo "$((i+1)). ${dirs[i]}"
+# --- Build, show and confirm the restore command --------------------------
+restore_cmd=(proxmox-backup-client restore "$snapshot_path" "$archive" "$final_target")
+if [ -n "$PBS_HELPER_NS" ]; then
+    restore_cmd+=("--ns=$PBS_HELPER_NS")
+fi
+if [ "$PBS_HELPER_ALLOW_EXISTING_DIRS" -eq 1 ] || [ "$auto_allow_existing_dirs" -eq 1 ]; then
+    restore_cmd+=(--allow-existing-dirs true)
+fi
+if [ "$PBS_HELPER_OVERWRITE" -eq 1 ]; then
+    restore_cmd+=(--overwrite true)
+fi
+for pattern in "${PBS_HELPER_PATTERNS[@]}"; do
+    restore_cmd+=("--pattern=$pattern")
 done
+if [ -n "${PBS_RESTORE_CMD_APPEND_EXTRA_OPTS:-}" ]; then
+    # Word-split intentionally: this variable is a list of CLI options.
+    # Quoting inside it is not honoured, so option values containing
+    # spaces cannot be passed this way.
+    extra_opts_text="${PBS_RESTORE_CMD_APPEND_EXTRA_OPTS//$'\n'/ }"
+    read -ra extra_opts <<< "$extra_opts_text"
+    restore_cmd+=("${extra_opts[@]}")
+fi
 
-# Prompt to select a directory for restore
-read -p "Enter the number of the directory you want to restore to: " dir_selection
-
-# Validate user input for directory selection
-if [[ $dir_selection =~ ^[0-9]+$ && $dir_selection -ge 1 && $dir_selection -le ${#dirs[@]} ]]; then
-    selected_directory="${dirs[$((dir_selection-1))]}"
-    restore_path="$selected_directory/"
+summary_lines=(
+    ""
+    "Selected backup details:"
+    "  Snapshot: $snapshot_path"
+    "  Archive: $archive ($archive_kind archive)"
+)
+if [ -n "$create_dir" ]; then
+    summary_lines+=("  Restore to: $final_target (directory will be created)")
 else
-    echo "Invalid selection."
+    summary_lines+=("  Restore to: $final_target")
+fi
+if [ "$target_nonempty" -eq 1 ] && [ "$PBS_HELPER_OVERWRITE" -ne 1 ]; then
+    summary_lines+=(
+        "  Warning: the target directory is not empty. Existing files"
+        "  will make the restore fail unless --overwrite is given."
+    )
+fi
+summary_lines+=(
+    "  Repository: ${PBS_REPOSITORY:-unknown}"
+    "  Namespace: $(pbs_helper_namespace_desc)"
+    ""
+    "Restore command:"
+)
+if ! printf '%s\n' "${summary_lines[@]}"; then
+    echo "Error: could not display the restore details; aborting." >&2
+    exit 1
+fi
+if ! { printf '  '; printf '%q ' "${restore_cmd[@]}"; printf '\n\n'; }; then
+    echo "Error: could not display the restore command; aborting." >&2
     exit 1
 fi
 
-# Display summary of the selected restore operation
-echo -e "\nSelected backup details:"
-echo "Backup Type: $selected_backup_type"
-echo "Backup Time: $selected_backup_time"
-echo "Backup Host: $selected_backup_id"
-echo "Selected File: $selected_file"
-echo "Selected Restore Path: $restore_path"
-echo ""
-
-# Verify that the restore directory is writable by testing with a temporary file
-if ! { tempfile=$(mktemp -p "${restore_path}" .restore_test.XXXXXX) && rm -f "$tempfile"; } 2>/dev/null; then
-    echo "Error: The chosen restore directory '${restore_path}' is not writable."
-    exit 1
+if [ "$PBS_HELPER_YES" -ne 1 ]; then
+    if ! pbs_helper_confirm \
+        "Proceed with this restore? [Enter/y to continue, anything else to cancel] "; then
+        exit 1
+    fi
 fi
 
-# Confirm with user before proceeding with the restore operation
-read -rp "Are these details correct? Press Enter to continue or Ctrl+C to cancel..."
-
-# Build the restore command, potentially including namespace and extra options
-RESTORECMD="proxmox-backup-client restore ${selected_backup_type}/${selected_backup_id}/${selected_backup_time} ${selected_file} ${restore_path}"
-if [ -n "$PBS_DATASTORE_NS" ]; then
-    RESTORECMD+=" --ns ${PBS_DATASTORE_NS}"
+if [ -n "$probe_dir" ]; then
+    # A read-only mount can pass a plain -w test for root; probe with
+    # a real file now that the restore is confirmed.
+    if ! { probe="$(mktemp -p "$probe_dir" .restore_test.XXXXXX)" \
+            && rm -f "$probe"; } 2>/dev/null; then
+        echo "Error: restore target directory '$probe_dir' is not writable." >&2
+        echo "Directories under $backups_dir are often mounted read-only;" \
+            "restore to a writable path instead." >&2
+        exit 1
+    fi
 fi
 
-if [ -n "$PBS_RESTORE_CMD_APPEND_EXTRA_OPTS" ]; then
-    RESTORECMD+=" ${PBS_RESTORE_CMD_APPEND_EXTRA_OPTS}"
+if [ -n "$create_dir" ]; then
+    if ! mkdir -p -- "$create_dir"; then
+        echo "Error: could not create restore target directory '$create_dir'." >&2
+        exit 1
+    fi
 fi
 
-# Display the final restore command for user confirmation
-echo -e "\nRestore command:"
-echo "${RESTORECMD}"
-
-# Final confirmation before executing the restore command
-read -rp "Is this restore command correct? Press Enter to continue or Ctrl+C to cancel..."
-
-# Execute the actual restore command
-$RESTORECMD
+"${restore_cmd[@]}"
+exit $?
