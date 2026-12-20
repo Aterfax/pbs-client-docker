@@ -98,7 +98,7 @@ s3_validate_config() {
         return 1
     fi
     if ! command -v "${S3_RCLONE_BIN}" >/dev/null 2>&1; then
-        s3_log "Error: rclone binary '${S3_RCLONE_BIN}' not found."
+        s3_log "Error: rclone binary '${S3_RCLONE_BIN}' not found. S3 sources need the highly experimental *-experimental-s3 image variant; the standard image does not contain rclone."
         return 1
     fi
     if ! command -v "${S3_FUSERMOUNT_BIN}" >/dev/null 2>&1; then

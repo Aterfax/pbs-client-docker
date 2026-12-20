@@ -2,15 +2,14 @@
 # Proxmox Backup Solution Client Dockerfile.
 #
 #
-FROM ghcr.io/linuxserver/baseimage-debian:trixie
+FROM ghcr.io/linuxserver/baseimage-debian:trixie AS base
 
 LABEL maintainer="Aterfax"
 
 # Get initial required packages
 # jq, curl and hostname are used by the helper scripts and healthchecks;
 # install them explicitly rather than relying on the base image.
-# fuse3 provides fusermount3 for optional S3 FUSE mount sources.
-RUN apt-get update && apt-get install -y wget cron expect nullmailer bsd-mailx ca-certificates curl jq hostname fuse3
+RUN apt-get update && apt-get install -y wget cron expect nullmailer bsd-mailx ca-certificates curl jq hostname
 
 # Get the Proxmox signing keys and add to trust store
 RUN curl -fsSL -o /usr/share/keyrings/proxmox-archive-keyring.gpg https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg && \
@@ -23,10 +22,6 @@ apt-get autoclean -y && \
 apt-get autoremove -y && \
 rm -rf /var/lib/apt/lists/* && \
 rm -rf /var/cache/apt/archives
-
-# rclone for optional S3 FUSE mount sources (see README). Pinned; the
-# multi-arch image resolves to the build platform.
-COPY --from=rclone/rclone:1.71.0 /usr/local/bin/rclone /usr/local/bin/rclone
 
 # This is the mount point to put your volumes / bind mounts.
 RUN mkdir /backups
@@ -59,3 +54,20 @@ COPY ./src/helper_scripts/* /usr/local/sbin/
 RUN chmod +x /usr/local/sbin/*
 
 COPY ./src/branding.txt /etc/s6-overlay/s6-rc.d/init-adduser/branding
+
+# Highly experimental S3 FUSE variant. Published only under the
+# *-experimental-s3 tag family; the standard image above (the default
+# target, last stage) contains neither rclone nor fuse3. Build with
+# --target experimental-s3. rclone is pinned; the multi-arch image
+# resolves to the build platform.
+FROM base AS experimental-s3
+RUN apt-get update && apt-get install -y fuse3 && \
+apt-get autoclean -y && \
+rm -rf /var/lib/apt/lists/* && \
+rm -rf /var/cache/apt/archives
+COPY --from=rclone/rclone:1.71.0 /usr/local/bin/rclone /usr/local/bin/rclone
+LABEL org.opencontainers.image.title="pbs-client (experimental S3 FUSE variant)"
+
+# Standard image. Keep this stage last so a plain build with no
+# --target produces the standard image.
+FROM base AS standard
