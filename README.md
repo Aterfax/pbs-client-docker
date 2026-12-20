@@ -141,7 +141,7 @@ RCLONE_CONFIG_FILE=/run/secrets/rclone.conf
 
 Each source mounts at `/backups/s3-<name>` during the run and is unmounted afterwards. Any mount or manifest failure aborts the backup through the normal email/healthcheck failure signalling, rather than backing up an empty mountpoint as if the bucket were empty.
 
-The container needs extra permissions for FUSE, measured as the minimum on AppArmor and SELinux hosts:
+The container needs extra permissions for FUSE, measured as the minimum on AppArmor and SELinux hosts. On AppArmor hosts, install the profile included in this repository at [`docker-compose/apparmor-pbs-fuse-min`](docker-compose/apparmor-pbs-fuse-min) on the Docker host first; that file carries the install commands at the top.
 
 ```yaml
 devices:
