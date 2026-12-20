@@ -2,6 +2,10 @@
 # PBS Client Dockerfile for ARM64
 #
 
+# Named stage so Dependabot's docker updater, which only reads FROM
+# lines, proposes rclone pin bumps. Keep in sync in both Dockerfiles.
+FROM rclone/rclone:1.71.0 AS rclone
+
 FROM ghcr.io/linuxserver/baseimage-debian:trixie AS base
 
 LABEL maintainer="Aterfax"
@@ -55,7 +59,7 @@ COPY ./src/branding.txt /etc/s6-overlay/s6-rc.d/init-adduser/branding
 FROM base AS experimental-s3
 RUN apt-get update && apt-get install -y fuse3 && \
     rm -rf /var/lib/apt/lists/*
-COPY --from=rclone/rclone:1.71.0 /usr/local/bin/rclone /usr/local/bin/rclone
+COPY --from=rclone /usr/local/bin/rclone /usr/local/bin/rclone
 LABEL org.opencontainers.image.title="pbs-client (experimental S3 FUSE variant)"
 
 # Standard image. Keep this stage last so a plain build with no
