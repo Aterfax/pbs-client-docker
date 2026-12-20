@@ -1,0 +1,35 @@
+# Minimal AppArmor profile for the S3 FUSE mount mode, as an alternative
+# to apparmor:unconfined on AppArmor hosts. Install on the Docker host:
+#   sudo cp apparmor-pbs-fuse-min /etc/apparmor.d/pbs-fuse-min
+#   sudo apparmor_parser -r /etc/apparmor.d/pbs-fuse-min
+# then in compose:
+#   security_opt:
+#     - apparmor=pbs-fuse-min
+#
+# Tested on Ubuntu 25.04 Docker: rclone FUSE mount at /backups/s3-<name>
+# succeeds, mounting at other paths and mounting tmpfs are denied.
+# The mount rules are the restricted part; file and network access stay
+# broad because the container does other work (s6 init, PBS client,
+# hooks). Deriving from the docker-default profile plus the two mount
+# rules below would be tighter still.
+#include <tunables/global>
+profile pbs-fuse-min flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+  network,
+  capability sys_admin,
+  capability dac_override,
+  capability dac_read_search,
+  capability chown,
+  capability fowner,
+  capability setuid,
+  capability setgid,
+  capability mknod,
+  mount fstype=fuse.rclone -> /backups/s3-*/,
+  umount /backups/s3-*/,
+  /dev/fuse rw,
+  file,
+  /{usr/,}bin/** ix,
+  /{usr/,}sbin/** ix,
+  deny /proc/sys/** w,
+  deny /sys/** w,
+}

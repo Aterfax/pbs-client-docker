@@ -2,7 +2,7 @@
 # PBS Client Dockerfile for ARM64
 #
 
-FROM ghcr.io/linuxserver/baseimage-debian:trixie
+FROM ghcr.io/linuxserver/baseimage-debian:trixie AS base
 
 LABEL maintainer="Aterfax"
 
@@ -46,3 +46,18 @@ COPY ./src/helper_scripts/* /usr/local/sbin/
 RUN chmod +x /usr/local/sbin/*
 
 COPY ./src/branding.txt /etc/s6-overlay/s6-rc.d/init-adduser/branding
+
+# Highly experimental S3 FUSE variant. Published only under the
+# *-experimental-s3 tag family; the standard image above (the default
+# target, last stage) contains neither rclone nor fuse3. Build with
+# --target experimental-s3. rclone is pinned; the multi-arch image
+# resolves to the build platform.
+FROM base AS experimental-s3
+RUN apt-get update && apt-get install -y fuse3 && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=rclone/rclone:1.71.0 /usr/local/bin/rclone /usr/local/bin/rclone
+LABEL org.opencontainers.image.title="pbs-client (experimental S3 FUSE variant)"
+
+# Standard image. Keep this stage last so a plain build with no
+# --target produces the standard image.
+FROM base AS standard
