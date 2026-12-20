@@ -140,3 +140,61 @@ jobs:
             -t ghcr.io/aterfax/pbs-client:${DATE} \
             ghcr.io/aterfax/pbs-client:amd64-${DATE} \
             ghcr.io/aterfax/pbs-client:arm64-${DATE}
+
+      ###########################################################
+      # Highly experimental S3 FUSE variant. Separate tag family
+      # (*-experimental-s3) with its own latest; standard tags
+      # above are untouched. Same test gate as the standard
+      # image via the job-level needs.
+      ###########################################################
+      - name: Build and push AMD64 experimental S3 image
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --target experimental-s3 \
+            -f docker/Dockerfile \
+            -t aterfax/pbs-client:amd64-latest-experimental-s3 \
+            -t aterfax/pbs-client:amd64-${DATE}-experimental-s3 \
+            -t ghcr.io/aterfax/pbs-client:amd64-latest-experimental-s3 \
+            -t ghcr.io/aterfax/pbs-client:amd64-${DATE}-experimental-s3 \
+            ./docker \
+            --push
+
+      - name: Build and push ARM64 experimental S3 image
+        run: |
+          docker buildx build \
+            --platform linux/arm64 \
+            --target experimental-s3 \
+            -f docker/Dockerfile.arm64 \
+            -t aterfax/pbs-client:arm64-latest-experimental-s3 \
+            -t aterfax/pbs-client:arm64-${DATE}-experimental-s3 \
+            -t ghcr.io/aterfax/pbs-client:arm64-latest-experimental-s3 \
+            -t ghcr.io/aterfax/pbs-client:arm64-${DATE}-experimental-s3 \
+            ./docker \
+            --push
+
+      - name: Create and push experimental S3 multi-arch manifest
+        run: |
+          # DockerHub latest-experimental-s3
+          docker buildx imagetools create \
+            -t aterfax/pbs-client:latest-experimental-s3 \
+            aterfax/pbs-client:amd64-latest-experimental-s3 \
+            aterfax/pbs-client:arm64-latest-experimental-s3
+
+          # DockerHub dated experimental S3
+          docker buildx imagetools create \
+            -t aterfax/pbs-client:${DATE}-experimental-s3 \
+            aterfax/pbs-client:amd64-${DATE}-experimental-s3 \
+            aterfax/pbs-client:arm64-${DATE}-experimental-s3
+
+          # GHCR latest-experimental-s3
+          docker buildx imagetools create \
+            -t ghcr.io/aterfax/pbs-client:latest-experimental-s3 \
+            ghcr.io/aterfax/pbs-client:amd64-latest-experimental-s3 \
+            ghcr.io/aterfax/pbs-client:arm64-latest-experimental-s3
+
+          # GHCR dated experimental S3
+          docker buildx imagetools create \
+            -t ghcr.io/aterfax/pbs-client:${DATE}-experimental-s3 \
+            ghcr.io/aterfax/pbs-client:amd64-${DATE}-experimental-s3 \
+            ghcr.io/aterfax/pbs-client:arm64-${DATE}-experimental-s3

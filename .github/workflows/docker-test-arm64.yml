@@ -41,6 +41,9 @@ jobs:
       - name: Test helper scripts.
         run: bash docker/src/tests/test-helpers.sh
 
+      - name: Test S3 FUSE mount include.
+        run: bash docker/src/tests/test-s3-mount.sh
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
 
@@ -83,3 +86,20 @@ jobs:
             'mkdir -p /run/s6/container_environment && command -v jq curl hostname >/dev/null && for h in backupnow lastbackup list-all-backups list-all-backup-files list-backup-files restore-backup send-mail-notification pbs-helpers helper-common-functions logger_function cron-validation-functions; do test -x /usr/local/sbin/$h && /usr/local/sbin/$h --help >/dev/null || { echo "helper $h failed"; exit 1; }; done && pbs-helpers >/dev/null && pbs-helpers restore-backup >/dev/null'
           docker run --rm --platform linux/arm64 --entrypoint /bin/bash aterfax/pbs-client:arm64-test -c \
             'openssl list -tls1_3 -tls-groups | grep -qw X25519MLKEM768'
+          # The standard image must not contain the experimental S3
+          # tooling; that lives only in the *-experimental-s3 tags.
+          docker run --rm --platform linux/arm64 --entrypoint /bin/bash aterfax/pbs-client:arm64-test -c \
+            '! command -v rclone && ! command -v fusermount3'
+
+      # Build and smoke test the highly experimental S3 FUSE variant.
+      - name: Build experimental S3 ARM64 image
+        run: |
+          docker buildx build \
+            --platform linux/arm64 \
+            --target experimental-s3 \
+            --load \
+            -t aterfax/pbs-client:arm64-test-experimental-s3 \
+            -f docker/Dockerfile.arm64 \
+            docker
+          docker run --rm --platform linux/arm64 --entrypoint /bin/bash aterfax/pbs-client:arm64-test-experimental-s3 -c \
+            'rclone version && command -v fusermount3'

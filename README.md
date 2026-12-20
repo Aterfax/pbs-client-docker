@@ -41,7 +41,7 @@ For more in depth instructions, see: [Using-the-DockerHub-provided-image](#Using
 * **Customizable Backup Options** - Append extra PBS CLI options via `PBS_BACKUP_CMD_APPEND_EXTRA_OPTS` and restore options via `PBS_RESTORE_CMD_APPEND_EXTRA_OPTS`.
 * **Healthchecks.io Integration** - Optional monitoring via self-hosted or central Healthchecks.io.
 * **Email Notifications** - Optional success/failure notifications via SMTP configuration.
-* **S3 Sources (experimental)** - Back up S3 buckets/prefixes mounted read-only via rclone FUSE for the duration of each run. See [S3 sources](#s3-sources-experimental).
+* **S3 Sources (highly experimental, separate image)** - Back up S3 buckets/prefixes mounted read-only via rclone FUSE for the duration of each run. Only in the `*-experimental-s3` image tags, never in the standard image. See [S3 sources](#s3-sources-highly-experimental).
 * **Bash based ``pre.d`` and ``post.d`` user hooks** - Optional user supplied bash scripts can run before or after backup.
 * **Timezone Configurable** - Set container timezone with `TZ`.
 * **S6-based Supervision** - Long-running container managed with s6, optional mail service, and clean logging.
@@ -111,7 +111,10 @@ Nothing changes unless you opt out. To opt out, on a fresh or an existing instal
 
 If exactly one of ``master-private.pem`` and ``master-public.pem`` exists, key setup fails with an error rather than guessing, except in ``off`` mode where a lone public key is renamed aside as above. Any other ``PBS_MASTER_KEY`` value also fails startup key setup without generating anything.
 
-### S3 sources (experimental)
+### S3 sources (highly experimental)
+
+> **Warning: highly experimental.** S3 support ships only in a separate, clearly delineated image family, `latest-experimental-s3` (plus dated and per-architecture equivalents, for example `2026-12-20-experimental-s3`, `amd64-latest-experimental-s3`, `arm64-latest-experimental-s3`), on both Docker Hub (`aterfax/pbs-client`) and GHCR (`ghcr.io/aterfax/pbs-client`). The standard tags (`latest`, dated, `amd64-*`, `arm64-*`) are unaffected and contain neither rclone nor fuse3; setting `S3_SOURCES` on a standard image fails startup validation rather than silently doing nothing. Expect breakage, verify restores, and do not rely on this as your only backup of a bucket.
+
 
 S3 buckets or prefixes can be backed up by mounting them read-only with [rclone](https://rclone.org/s3/) for the duration of each backup run. Nothing is staged on local disk, which suits buckets larger than the available storage. Each source becomes a normal `.pxar` archive in the same snapshot as any `/backups` directories, plus a manifest archive recording the object listing.
 
@@ -164,7 +167,7 @@ Behaviour worth knowing:
 * **Consistency.** Listing-time, not transactional: objects changed or deleted mid-run may error or be captured torn, as with a live filesystem. Current objects only; bucket version history is not backed up, PBS snapshots provide the history.
 * **Restore** is manual for now: extract the archive with `restore-backup`, then `rclone sync` the extracted tree back to the bucket with separate write credentials, dry-run first.
 
-This feature is experimental. It has been tested end to end against a real PBS server with a local S3 endpoint: backup, unchanged re-run reusing all object data via metadata change detection, and restore with matching checksums. It has not been tested against a production S3 provider.
+This feature is highly experimental. It has been tested end to end against a real PBS server with a local S3 endpoint: backup, unchanged re-run reusing all object data via metadata change detection, and restore with matching checksums. It has not been tested against a production S3 provider.
 
 ### Common post installation configuration actions
 
@@ -212,7 +215,7 @@ The following environment variables can be configured to customize the behavior 
 | **PRE_HOOK_DIR**                      | `/hooks/pre.d`                         | Any non-empty string (folder path) | Optional: Directory containing bash script pre-backup hooks to run.  |
 | **POST_HOOK_DIR**                     | `/hooks/post.d`                        | Any non-empty string (folder path) | Optional: Directory containing bash script post-backup hooks to run. |
 | **HOOK_TIMEOUT**                      | `300`                                  | Any valid whole number             | Optional: The maximum time in seconds all hooks are allowed to take. |
-| **S3_SOURCES**                        | *(unset)*                              | `name=remote:bucket[/prefix]`, comma-separated | Optional, experimental: S3 sources to mount read-only during backups. See [S3 sources](#s3-sources-experimental). |
+| **S3_SOURCES**                        | *(unset)*                              | `name=remote:bucket[/prefix]`, comma-separated | Optional, highly experimental, `*-experimental-s3` image only: S3 sources to mount read-only during backups. See [S3 sources](#s3-sources-highly-experimental). |
 | **RCLONE_CONFIG_FILE**                | *(unset)*                              | Path to a readable file            | Required with S3_SOURCES: rclone config defining the remotes, with read-only credentials. |
 | **S3_MANIFEST_MODE**                  | `basic`                                | `off`, `basic` or `metadata`       | Optional: Object listing manifest stored in the snapshot. `off` also disables key-conflict detection. |
 | **S3_CHANGE_DETECTION_MODE**          | `metadata`                             | `metadata`, `data` or `legacy`     | Optional: PBS change detection mode appended when S3 sources are enabled. |

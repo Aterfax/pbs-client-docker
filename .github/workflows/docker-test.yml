@@ -79,7 +79,22 @@ jobs:
             'mkdir -p /run/s6/container_environment && command -v jq curl hostname >/dev/null && for h in backupnow lastbackup list-all-backups list-all-backup-files list-backup-files restore-backup send-mail-notification pbs-helpers helper-common-functions logger_function cron-validation-functions; do test -x /usr/local/sbin/$h && /usr/local/sbin/$h --help >/dev/null || { echo "helper $h failed"; exit 1; }; done && pbs-helpers >/dev/null && pbs-helpers restore-backup >/dev/null'
           docker run --rm --entrypoint /bin/bash pbs-client:test -c \
             'openssl list -tls1_3 -tls-groups | grep -qw X25519MLKEM768'
+          # The standard image must not contain the experimental S3
+          # tooling; that lives only in the *-experimental-s3 tags.
           docker run --rm --entrypoint /bin/bash pbs-client:test -c \
+            '! command -v rclone && ! command -v fusermount3'
+
+      # Build and smoke test the highly experimental S3 FUSE variant.
+      - name: Build experimental S3 image
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --target experimental-s3 \
+            --load \
+            -t pbs-client:test-experimental-s3 \
+            -f docker/Dockerfile \
+            ./docker
+          docker run --rm --entrypoint /bin/bash pbs-client:test-experimental-s3 -c \
             'rclone version && command -v fusermount3'
 
       # Smoke test: the container must boot its s6 services and start
