@@ -37,8 +37,12 @@ touch "${CRONLOG_FILE}"
 echo "${CRON_LINE}" > "${CRON_FILE}"
 chmod +x "${CRON_FILE}"
 
-# Fix cron timezone before starting
-ln -sf "/usr/share/zoneinfo/${TZ}" /etc/localtime
+# Fix cron timezone before starting. Tolerate a read-only root
+# filesystem (hardened compose profile): the TZ environment variable
+# still applies to processes, and users can bind-mount a zoneinfo file
+# over /etc/localtime if they need the symlink target changed.
+ln -sf "/usr/share/zoneinfo/${TZ}" /etc/localtime 2>/dev/null || \
+    echo "Warning: could not set /etc/localtime (read-only filesystem?); relying on TZ=${TZ:-unset}."
 
 # Start the cron service
 service cron start

@@ -1,0 +1,79 @@
+# Hardened example for the standard image. See "Hardened compose
+# profile" in the README for what each setting does and the trade-offs.
+#
+# Not for the experimental S3 image: FUSE mounting needs /dev/fuse and
+# SYS_ADMIN, which this profile deliberately drops. Use the standard
+# docker-compose.yml for S3 sources.
+services:
+  pbs-client:
+    image: aterfax/pbs-client:latest
+    container_name: pbs-client
+    hostname: pbs-client
+    restart: unless-stopped
+    env_file:
+      - .env
+
+    # Root filesystem read-only. Everything the container writes at
+    # runtime is on a tmpfs below or in the config volume, so a
+    # compromised process cannot persist changes to the image.
+    read_only: true
+
+    # Drop every capability. None are added back: combined with
+    # no-new-privileges below, added capabilities would not be
+    # effective for root processes anyway. The consequence is that
+    # root in the container has no DAC_OVERRIDE, so the config
+    # directory must be owned by root (chown -R 0:0 ./pbsconfig) and
+    # backup sources must be readable by root.
+    cap_drop:
+      - ALL
+
+    # Processes cannot gain privileges via setuid binaries or file
+    # capabilities.
+    security_opt:
+      - no-new-privileges:true
+
+    # Bound fork bombs and runaway hooks. Raise if your hooks spawn
+    # many processes. A memory limit is deliberately not set: client
+    # memory use scales with archive size, so set mem_limit to suit
+    # your backups if you want one.
+    pids_limit: 256
+    #mem_limit: 1g
+
+    # Writable paths on tmpfs, since the root filesystem is read-only:
+    # /run for s6 (exec: s6 runs service scripts from there), /tmp for
+    # backup markers and the backup lock, /etc/cron.d for the generated
+    # cron entry, /etc/nullmailer for the generated relay config (which
+    # contains the SMTP password, so tmpfs also keeps it off disk), and
+    # the nullmailer spool.
+    tmpfs:
+      - /run:exec
+      - /etc/cron.d
+      - /etc/nullmailer
+      - /var/spool/nullmailer
+    volumes:
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 1073741824
+      # Keys and cron.log. This must stay writable.
+      - ./pbsconfig/:/root/.config/proxmox-backup/
+      # Backup sources read-only, so the container cannot modify or
+      # delete the data it backs up. Change to read-write only if you
+      # restore into these paths with restore-backup.
+      - ./backups/test1:/backups/test1:ro
+      - ./backups/test2:/backups/test2:ro
+      - ./backups/test3:/backups/test3:ro
+      # Hooks, read-only. See the .env.example.
+      #- ./hooks/pre.d:/hooks/pre.d:ro
+      #- ./hooks/post.d:/hooks/post.d:ro
+
+    # Cap container log growth on the host.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    # The image HEALTHCHECK is inherited: it fails only if cron is not
+    # running, and reports last backup status without failing on a
+    # stale backup. See HEALTHCHECK_STALE_BACKUP_FAILS in the README.

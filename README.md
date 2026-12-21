@@ -92,6 +92,25 @@ For more in depth instructions, see: [Using-the-DockerHub-provided-image](#Using
 * You can now follow the instructions as per the [Using the DockerHub provided image](#Using-the-DockerHub-provided-image) section.
 
 
+### Hardened compose profile
+
+[docker-compose/docker-compose.hardened.yml](docker-compose/docker-compose.hardened.yml) is an example for the standard image with the container locked down as far as it can be while still backing up, restoring, running cron and sending mail. Use it instead of the standard compose file, amending image, volumes and `.env` the same way. It sets:
+
+* `read_only: true`: the root filesystem is read-only, so a compromised process cannot persist changes to the image. The paths the container writes at runtime are tmpfs mounts: `/run` (s6, needs `exec`), `/tmp` (backup markers and lock), `/etc/cron.d` (generated cron entry), `/etc/nullmailer` (generated relay config, which contains the SMTP password, so tmpfs also keeps it off disk) and the nullmailer spool. The config volume stays writable for keys and `cron.log`.
+* `cap_drop: [ALL]` with none added back. Combined with `no-new-privileges`, added capabilities would not be effective for root processes anyway, so the profile does not pretend otherwise. The consequence is that root in the container has no `DAC_OVERRIDE`: the config directory must be owned by root (`chown -R 0:0 ./pbsconfig`) and backup sources must be readable by root, or the container will fail to write `cron.log` and keys, or to read restrictive files.
+* `no-new-privileges:true`, so processes cannot gain privileges via setuid binaries or file capabilities.
+* Backup sources mounted `:ro`, so the container cannot modify or delete the data it backs up. Change a mount to read-write only if you restore into it with `restore-backup`.
+* `pids_limit` to bound fork bombs and runaway hooks, and capped log rotation. No memory limit is set by default because client memory use scales with archive size; the file shows where to add one.
+* The image `HEALTHCHECK` is inherited unchanged.
+
+Trade-offs and limits:
+
+* This profile is for the standard image only. The experimental S3 variant needs `/dev/fuse` and `SYS_ADMIN` to mount FUSE, which this profile deliberately drops, so S3 sources must use the standard compose file with its documented AppArmor profile.
+* The container still runs as root. Full non-root operation is a much larger change (s6 services, cron, nullmailer and key file ownership all assume root) and is not attempted here; the profile instead removes the privileges root would normally carry.
+* Restoring is the exception: archive extraction sets file ownership, which needs the `CHOWN` capability, and `no-new-privileges` prevents added capabilities taking effect for root. Restores of root-owned files work as-is; to restore files owned by other users, temporarily remove `security_opt` and add `cap_add: [CHOWN]` (and make the restore target writable) for the restore, then revert. Backups are unaffected.
+* Hooks run under the same restrictions. A hook that writes outside `/tmp`, the config volume or its own mounts, or that needs extra capabilities, will fail; mount what it needs explicitly.
+* With a read-only root filesystem the container cannot update `/etc/localtime` or `/etc/mailname` and logs a warning instead. The `TZ` environment variable still applies; bind-mount a zoneinfo file over `/etc/localtime` if you need that changed as well.
+
 ## Configuration
 
 ### Secrets from files
