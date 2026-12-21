@@ -54,6 +54,11 @@ first_run=0
 # opts to allow the first backup, or on every run after the first.
 if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
 
+    # Load and validate configuration first: invalid first-class backup
+    # variables fail here, before hooks run or PBS is contacted.
+    # shellcheck source=/dev/null
+    source "${SCRIPT_DIR}/../setup_check/run_include"
+
     # One backup at a time, whatever started it: cron firing during a
     # long backup, or backupnow during a cron run, must not run a
     # second client against the same backup group. The lock is held
@@ -166,6 +171,55 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
         BACKUPCMD+=(--ns "$PBS_DATASTORE_NS")
     fi
 
+    # First-class backup variables, validated in setup_check. They are
+    # added before PBS_BACKUP_CMD_APPEND_EXTRA_OPTS, which is retained
+    # as the escape hatch for anything without a variable: extra
+    # options are appended last, so for single-value client options an
+    # explicit extra option wins over the variable. Warn when both set
+    # the same option so the override is never silent.
+    warn_extra_opt_override() { # $1 = option name, $2 = variable name
+        case " ${PBS_BACKUP_CMD_APPEND_EXTRA_OPTS:-} " in
+            *" $1 "*|*" $1="*)
+                echo "Warning: $1 is set via PBS_BACKUP_CMD_APPEND_EXTRA_OPTS and $2; the extra option wins."
+                ;;
+        esac
+    }
+    if [ -n "${PBS_BACKUP_ID:-}" ]; then
+        BACKUPCMD+=(--backup-id "$PBS_BACKUP_ID")
+        warn_extra_opt_override --backup-id PBS_BACKUP_ID
+    fi
+    if [ -n "${PBS_BACKUP_TYPE:-}" ]; then
+        BACKUPCMD+=(--backup-type "$PBS_BACKUP_TYPE")
+        warn_extra_opt_override --backup-type PBS_BACKUP_TYPE
+    fi
+    if [ -n "${PBS_CHANGE_DETECTION_MODE:-}" ]; then
+        BACKUPCMD+=(--change-detection-mode "$PBS_CHANGE_DETECTION_MODE")
+        warn_extra_opt_override --change-detection-mode PBS_CHANGE_DETECTION_MODE
+    fi
+    if [ -n "${PBS_BACKUP_EXCLUDE_PATTERNS:-}" ]; then
+        while IFS= read -r exclude_pattern; do
+            [ -n "$exclude_pattern" ] && BACKUPCMD+=(--exclude "$exclude_pattern")
+        done <<< "$PBS_BACKUP_EXCLUDE_PATTERNS"
+    fi
+    if [ -n "${PBS_BACKUP_RATE:-}" ]; then
+        BACKUPCMD+=(--rate "$PBS_BACKUP_RATE")
+        warn_extra_opt_override --rate PBS_BACKUP_RATE
+    fi
+    if [ -n "${PBS_BACKUP_BURST:-}" ]; then
+        BACKUPCMD+=(--burst "$PBS_BACKUP_BURST")
+        warn_extra_opt_override --burst PBS_BACKUP_BURST
+    fi
+    if [ -n "${PBS_CRYPT_MODE:-}" ]; then
+        BACKUPCMD+=(--crypt-mode "$PBS_CRYPT_MODE")
+        warn_extra_opt_override --crypt-mode PBS_CRYPT_MODE
+    fi
+    DRY_RUN=0
+    if [ "${PBS_BACKUP_DRY_RUN:-}" = "1" ]; then
+        DRY_RUN=1
+        BACKUPCMD+=(--dry-run true)
+        echo "PBS_BACKUP_DRY_RUN=1: dry run, nothing will be uploaded."
+    fi
+
     if [ -n "$PBS_BACKUP_CMD_APPEND_EXTRA_OPTS" ]; then
         read -ra EXTRA_OPTS <<< "$PBS_BACKUP_CMD_APPEND_EXTRA_OPTS"
         BACKUPCMD+=("${EXTRA_OPTS[@]}")
@@ -180,15 +234,15 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
                 echo "Warning: change detection mode set via PBS_BACKUP_CMD_APPEND_EXTRA_OPTS, S3_CHANGE_DETECTION_MODE ignored."
                 ;;
             *)
-                s3_opt="$(s3_change_detection_opt)"
-                [ -n "$s3_opt" ] && BACKUPCMD+=("$s3_opt")
+                if [ -n "${PBS_CHANGE_DETECTION_MODE:-}" ]; then
+                    echo "PBS_CHANGE_DETECTION_MODE=$PBS_CHANGE_DETECTION_MODE overrides S3_CHANGE_DETECTION_MODE."
+                else
+                    s3_opt="$(s3_change_detection_opt)"
+                    [ -n "$s3_opt" ] && BACKUPCMD+=("$s3_opt")
+                fi
                 ;;
         esac
     fi
-
-    # Source the variables from the setup_check scripting include file.
-    # shellcheck source=/dev/null
-    source "${SCRIPT_DIR}/../setup_check/run_include"
 
     # Print out the repository and backup command on first run only.
     if [ "${first_run}" -eq 1 ]; then
@@ -201,7 +255,7 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
     backup_start_epoch="$(date +%s)"
 
     # A failed start ping must not abort the backup itself.
-    if [ -n "$HEALTHCHECKSURL" ]; then
+    if [ -n "$HEALTHCHECKSURL" ] && [ "$DRY_RUN" -eq 0 ]; then
         curl -fsS -m 10 --retry 5 -o /dev/null "${HEALTHCHECKSURL}/start" \
             || echo "Warning: healthchecks start ping failed, continuing with backup."
     fi
@@ -222,13 +276,53 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
         echo "Error: ${S3_MOUNT_ERROR}. Backup not attempted."
         BACKUP_EXIT_CODE=1
     else
-        # Run the actual backup command.
-        "${BACKUPCMD[@]}" 2>&1
-        BACKUP_EXIT_CODE=$?
+        # Run the actual backup command. When a snapshot comment is
+        # configured, capture the output (still streaming it) so the
+        # snapshot path can be parsed for the notes update below.
+        if [ -n "${PBS_SNAPSHOT_COMMENT:-}" ] && [ "$DRY_RUN" -eq 0 ]; then
+            BACKUP_OUTPUT_FILE="$(mktemp)"
+            "${BACKUPCMD[@]}" 2>&1 | tee "$BACKUP_OUTPUT_FILE"
+            BACKUP_EXIT_CODE=${PIPESTATUS[0]}
+        else
+            "${BACKUPCMD[@]}" 2>&1
+            BACKUP_EXIT_CODE=$?
+        fi
     fi
 
-    # Run post backup user hooks
-    if [ "${BACKUP_EXIT_CODE}" -eq 0 ]; then
+    # Snapshot comment: the client has no backup-time comment option,
+    # so set the snapshot notes after a successful backup. The
+    # template may use {hostname}, {backup-id}, {backup-type}, {date}
+    # and {snapshot}. A notes failure warns but does not fail the
+    # backup: the snapshot itself is valid.
+    if [ "$BACKUP_EXIT_CODE" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] \
+        && [ -n "${PBS_SNAPSHOT_COMMENT:-}" ]; then
+        snapshot_path="$(grep -oE '(host|vm|ct)/[A-Za-z0-9_.-]+/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z' \
+            "$BACKUP_OUTPUT_FILE" | head -1)"
+        if [ -n "$snapshot_path" ]; then
+            comment="$PBS_SNAPSHOT_COMMENT"
+            comment="${comment//\{hostname\}/$(hostname)}"
+            comment="${comment//\{backup-id\}/${PBS_BACKUP_ID:-$(hostname)}}"
+            comment="${comment//\{backup-type\}/${PBS_BACKUP_TYPE:-host}}"
+            comment="${comment//\{date\}/$(date +"%Y-%m-%d %H:%M:%S %Z")}"
+            comment="${comment//\{snapshot\}/$snapshot_path}"
+            notes_cmd=(proxmox-backup-client snapshot notes update "$snapshot_path" "$comment")
+            [ -n "$PBS_DATASTORE_NS" ] && notes_cmd+=(--ns "$PBS_DATASTORE_NS")
+            if "${notes_cmd[@]}"; then
+                echo "Snapshot comment set on $snapshot_path."
+            else
+                echo "Warning: failed to set snapshot comment on $snapshot_path; the backup itself succeeded."
+            fi
+        else
+            echo "Warning: could not determine the snapshot path from the backup output; snapshot comment not set."
+        fi
+    fi
+    [ -n "${BACKUP_OUTPUT_FILE:-}" ] && rm -f "$BACKUP_OUTPUT_FILE"
+
+    # Run post backup user hooks. A dry run uploaded nothing, so post
+    # hooks (which may prune, notify or clean up dumps) do not run.
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "Dry run finished with exit code ${BACKUP_EXIT_CODE}; no snapshot was created."
+    elif [ "${BACKUP_EXIT_CODE}" -eq 0 ]; then
         [ -n "$POST_HOOK_DIR" ] && run_hook_dir "$POST_HOOK_DIR"
     else
         echo "Backup failed, skipping post hooks"
@@ -245,14 +339,14 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
         trap - EXIT
     fi
 
-    # Only a successful backup updates the last-success timestamp.
-    if [ "${BACKUP_EXIT_CODE}" -eq 0 ]; then
+    # Only a successful real backup updates the last-success timestamp.
+    if [ "${BACKUP_EXIT_CODE}" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
         echo "$(date +"%Y-%m-%d %H:%M:%S")" > "${successfile}"
     fi
 
     # Only attempt email if SMTP_HOST is defined and not empty. A mail
     # failure is logged but never changes the backup outcome.
-    if [ -n "${SMTP_HOST:-}" ]; then
+    if [ -n "${SMTP_HOST:-}" ] && [ "$DRY_RUN" -eq 0 ]; then
         SEND_MAIL="$(command -v send-mail-notification || echo /usr/local/sbin/send-mail-notification)"
         if [ "${BACKUP_EXIT_CODE}" -eq 0 ]; then
             if [ "${EMAIL_ON_SUCCESS:-0}" = "1" ]; then
@@ -269,8 +363,9 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
 
     # Generic webhook notification, mirroring the email toggles. A
     # webhook failure is logged but never changes the backup outcome
-    # or blocks the healthchecks finish ping below.
-    if [ -n "${WEBHOOK_URL:-}" ]; then
+    # or blocks the healthchecks finish ping below. Like email, it is
+    # suppressed on a dry run, which uploaded nothing.
+    if [ -n "${WEBHOOK_URL:-}" ] && [ "$DRY_RUN" -eq 0 ]; then
         SEND_WEBHOOK="$(command -v send-webhook-notification || echo /usr/local/sbin/send-webhook-notification)"
         export PBS_BACKUP_DURATION_SECONDS="$(( $(date +%s) - backup_start_epoch ))"
         if [ "${BACKUP_EXIT_CODE}" -eq 0 ]; then
@@ -287,7 +382,7 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
         unset PBS_BACKUP_DURATION_SECONDS
     fi
 
-    if [ -n "$HEALTHCHECKSURL" ]; then
+    if [ -n "$HEALTHCHECKSURL" ] && [ "$DRY_RUN" -eq 0 ]; then
         # We pipe the exit code to healthchecks, if it isn't zero, a warning will fire.
         curl -fsS -m 10 --retry 5 -o /dev/null "${HEALTHCHECKSURL}/${BACKUP_EXIT_CODE}" \
             || echo "Warning: healthchecks finish ping failed."

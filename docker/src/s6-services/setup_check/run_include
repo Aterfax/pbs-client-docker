@@ -141,3 +141,50 @@ if [ -n "${HOOK_TIMEOUT:-}" ] && ! [[ "$HOOK_TIMEOUT" =~ ^[0-9]+$ ]]; then
     echo "[user-hooks] WARNING: HOOK_TIMEOUT='$HOOK_TIMEOUT' is not a valid whole number. Falling back to default 300."
     export HOOK_TIMEOUT=300
 fi
+
+# First-class backup variables. Validate enumerated and numeric values
+# here so a typo fails container start (and any backup run, which also
+# sources this file) instead of being silently ignored or surfacing as
+# a cryptic client error mid-backup. Empty means unset.
+validate_backup_var() { # $1 = name, rest = allowed values
+    local name="$1" value="${!1:-}" allowed
+    shift
+    [ -n "$value" ] || return 0
+    for allowed in "$@"; do
+        [ "$value" = "$allowed" ] && return 0
+    done
+    echo "Error: $name='$value' is invalid. Valid values: $* (or leave unset)."
+    exit 1
+}
+
+validate_backup_var PBS_BACKUP_TYPE host vm ct
+validate_backup_var PBS_CHANGE_DETECTION_MODE legacy data metadata
+validate_backup_var PBS_CRYPT_MODE encrypt sign-only none
+validate_backup_var PBS_BACKUP_DRY_RUN 0 1
+
+if [ -n "${PBS_BACKUP_ID:-}" ] && ! [[ "$PBS_BACKUP_ID" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    echo "Error: PBS_BACKUP_ID='$PBS_BACKUP_ID' is invalid. Use letters, digits, '.', '_' and '-', starting with a letter or digit."
+    exit 1
+fi
+
+for v in PBS_BACKUP_RATE PBS_BACKUP_BURST; do
+    if [ -n "${!v:-}" ] && ! [[ "${!v}" =~ ^[0-9]+(B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)?$ ]]; then
+        echo "Error: $v='${!v}' is invalid. Use a whole number of bytes with an optional unit, e.g. 1048576, 512KB, 10MiB."
+        exit 1
+    fi
+done
+
+if [ -n "${PBS_BACKUP_BURST:-}" ] && [ -z "${PBS_BACKUP_RATE:-}" ]; then
+    echo "Warning: PBS_BACKUP_BURST is set without PBS_BACKUP_RATE; the burst size only applies with a rate limit."
+fi
+
+if [ "${UNENCRYPTED:-}" = "1" ] && [ -n "${PBS_CRYPT_MODE:-}" ] && [ "$PBS_CRYPT_MODE" != "none" ]; then
+    echo "Error: PBS_CRYPT_MODE='$PBS_CRYPT_MODE' conflicts with UNENCRYPTED=1. Remove one of them."
+    exit 1
+fi
+if [ "${PBS_CRYPT_MODE:-}" = "none" ] && [ "${UNENCRYPTED:-}" != "1" ]; then
+    echo "Warning: PBS_CRYPT_MODE=none means backups are neither encrypted nor signed, despite an encryption key being configured."
+fi
+if [ "${PBS_BACKUP_DRY_RUN:-}" = "1" ]; then
+    echo "Warning: PBS_BACKUP_DRY_RUN=1; backup runs will not upload anything or update the last-success marker."
+fi

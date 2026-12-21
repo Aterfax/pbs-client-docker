@@ -113,6 +113,25 @@ assert_rc 0 "exit 0"
 if [ ! -e "${TMP_ROOT}/cmd-ran" ]; then pass "command not executed by check script"; else fail "command not executed by check script"; fi
 assert_not_contains "$OUT" "Warning" "single source, no warning"
 
+echo "=== first-class backup variables are validated ==="
+run_check PBS_PASSWORD_FILE="${TMP_ROOT}/secret" PBS_BACKUP_TYPE=server
+assert_rc nonzero "invalid PBS_BACKUP_TYPE rejected"
+assert_contains "$OUT" "PBS_BACKUP_TYPE" "error names PBS_BACKUP_TYPE"
+run_check PBS_PASSWORD_FILE="${TMP_ROOT}/secret" PBS_CRYPT_MODE=signed
+assert_rc nonzero "invalid PBS_CRYPT_MODE rejected"
+run_check PBS_PASSWORD_FILE="${TMP_ROOT}/secret" PBS_BACKUP_DRY_RUN=yes
+assert_rc nonzero "invalid PBS_BACKUP_DRY_RUN rejected"
+run_check PBS_PASSWORD_FILE="${TMP_ROOT}/secret" PBS_BACKUP_RATE=fast
+assert_rc nonzero "invalid PBS_BACKUP_RATE rejected"
+run_check PBS_PASSWORD_FILE="${TMP_ROOT}/secret" PBS_BACKUP_ID=-bad
+assert_rc nonzero "invalid PBS_BACKUP_ID rejected"
+run_check PBS_PASSWORD_FILE="${TMP_ROOT}/secret" UNENCRYPTED=1 PBS_CRYPT_MODE=sign-only
+assert_rc nonzero "crypt mode conflicts with UNENCRYPTED=1"
+run_check PBS_PASSWORD_FILE="${TMP_ROOT}/secret" PBS_BACKUP_ID=myhost PBS_BACKUP_TYPE=host \
+    PBS_CHANGE_DETECTION_MODE=metadata PBS_CRYPT_MODE=sign-only \
+    PBS_BACKUP_RATE=10MiB PBS_BACKUP_BURST=20MiB PBS_BACKUP_DRY_RUN=0
+assert_rc 0 "valid first-class variables accepted"
+
 echo
 if [ "$failures" -eq 0 ]; then
     echo "All setup_check secret source tests passed."

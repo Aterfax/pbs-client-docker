@@ -20,6 +20,7 @@ cat > "${STUB_BIN}/proxmox-backup-client" <<'EOF'
 #!/bin/bash
 printf 'ARG:%s\n' "$@" >> "$STUB_CLIENT_LOG"
 echo "stub proxmox-backup-client output"
+[ -n "${STUB_SNAPSHOT_PATH:-}" ] && echo "Starting backup: $STUB_SNAPSHOT_PATH"
 exit "${STUB_EXIT:-0}"
 EOF
 
@@ -140,6 +141,10 @@ setup_case() {
     export PBS_PASSWORD="fake-password"
     export PBS_DATASTORE_NS=""
     export PBS_BACKUP_CMD_APPEND_EXTRA_OPTS=""
+    unset PBS_BACKUP_ID PBS_BACKUP_TYPE PBS_CHANGE_DETECTION_MODE \
+        PBS_BACKUP_EXCLUDE_PATTERNS PBS_BACKUP_RATE PBS_BACKUP_BURST \
+        PBS_CRYPT_MODE PBS_BACKUP_DRY_RUN PBS_SNAPSHOT_COMMENT UNENCRYPTED
+    export STUB_SNAPSHOT_PATH=""
     export HEALTHCHECKSHOSTNAME="https://healthchecks.example.invalid"
     export HEALTHCHECKSUUID="00000000-0000-0000-0000-000000000000"
     export HEALTHCHECKS_SELF_HOSTED="true"
@@ -427,6 +432,78 @@ assert_file_contains "$WEBHOOK_LOG" "WEBHOOK:SUCCESS" "success webhook attempted
 assert_file_contains "$OUT" "Warning: failed to send success webhook" "webhook failure logged as warning"
 assert_file_contains "$CURL_LOG" "/0" "healthcheck finish ping still sent after webhook failure"
 assert_file_nonempty "$SUCCESS" "last-success marker written despite webhook failure"
+echo "=== first-class backup variables compose with extra opts ==="
+setup_case first-class-vars
+mkdir -p "${BACKUPS}/data1"
+export PBS_BACKUP_ID="myhost"
+export PBS_BACKUP_TYPE="host"
+export PBS_CHANGE_DETECTION_MODE="metadata"
+export PBS_BACKUP_EXCLUDE_PATTERNS="/data1/cache
+*.tmp"
+export PBS_BACKUP_RATE="10MiB"
+export PBS_BACKUP_BURST="20MiB"
+export PBS_CRYPT_MODE="sign-only"
+export PBS_BACKUP_CMD_APPEND_EXTRA_OPTS="--include-dev /some/path"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "backup with first-class variables succeeds"
+for arg in "--backup-id" "myhost" "--backup-type" "--change-detection-mode" "metadata" \
+        "--exclude" "/data1/cache" "*.tmp" "--rate" "10MiB" "--burst" "20MiB" \
+        "--crypt-mode" "sign-only" "--include-dev" "/some/path"; do
+    assert_file_contains "$CLIENT_LOG" "ARG:$arg" "client receives $arg"
+done
+
+echo "=== extra opts override a first-class variable, with warning ==="
+setup_case extra-opts-override
+mkdir -p "${BACKUPS}/data1"
+export PBS_BACKUP_ID="myhost"
+export PBS_BACKUP_CMD_APPEND_EXTRA_OPTS="--backup-id otherhost"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "backup succeeds"
+assert_file_contains "$OUT" "the extra option wins" "override warned"
+# Extra opts are appended after the variable, so the client sees the
+# extra value last.
+last_id="$(grep -A1 -x 'ARG:--backup-id' "$CLIENT_LOG" | tail -1)"
+assert_eq "ARG:otherhost" "$last_id" "extra --backup-id comes last"
+
+echo "=== dry run uploads nothing and does not signal success ==="
+setup_case dry-run
+mkdir -p "${BACKUPS}/data1"
+export PBS_BACKUP_DRY_RUN="1"
+export WEBHOOK_URL="https://hooks.example.invalid/hook"
+export WEBHOOK_ON_SUCCESS="1"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "dry run exits 0"
+assert_file_contains "$CLIENT_LOG" "ARG:--dry-run" "client receives --dry-run"
+assert_file_absent_or_empty "$SUCCESS" "last-success marker not updated on dry run"
+assert_file_absent_or_empty "$MAIL_LOG" "no success email on dry run"
+assert_file_absent_or_empty "$WEBHOOK_LOG" "no success webhook on dry run"
+assert_file_absent_or_empty "$CURL_LOG" "no healthcheck pings on dry run"
+
+echo "=== snapshot comment sets notes after a successful backup ==="
+setup_case snapshot-comment
+mkdir -p "${BACKUPS}/data1"
+export PBS_BACKUP_ID="myhost"
+export PBS_SNAPSHOT_COMMENT="nightly {backup-id} {snapshot}"
+export STUB_SNAPSHOT_PATH="host/myhost/2026-01-01T00:00:00Z"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "backup with comment succeeds"
+assert_file_contains "$CLIENT_LOG" "ARG:notes" "notes update invoked"
+assert_file_contains "$CLIENT_LOG" "ARG:nightly myhost host/myhost/2026-01-01T00:00:00Z" "comment template expanded"
+assert_file_contains "$OUT" "Snapshot comment set" "comment success logged"
+
+echo "=== invalid first-class variable fails before the client runs ==="
+setup_case invalid-var
+mkdir -p "${BACKUPS}/data1"
+export PBS_CHANGE_DETECTION_MODE="metadta"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+if [ "$rc" -ne 0 ]; then pass "invalid mode exits non-zero"; else fail "invalid mode exits non-zero"; fi
+assert_file_absent_or_empty "$CLIENT_LOG" "client not invoked with invalid variable"
+assert_file_contains "$OUT" "PBS_CHANGE_DETECTION_MODE" "error names the variable"
 
 echo
 if [ "$failures" -eq 0 ]; then
