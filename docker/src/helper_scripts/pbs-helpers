@@ -32,6 +32,7 @@ EOF
 helpers=(
     backupnow
     lastbackup
+    healthcheck
     list-all-backups
     list-all-backup-files
     list-backup-files
@@ -102,6 +103,8 @@ Inspecting backups on the Proxmox Backup Server:
 
 Status and information:
   lastbackup             Show when the last successful backup finished.
+  healthcheck            Docker HEALTHCHECK probe: scheduler and last
+                         backup status.
   pbs-helpers            This list. pbs-helpers HELPER shows HELPER's help.
 
 Internal, not normally run by hand:
