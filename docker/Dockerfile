@@ -69,7 +69,7 @@ RUN chmod +x /usr/local/sbin/*
 HEALTHCHECK --interval=1m --timeout=10s --start-period=2m --retries=3 \
     CMD ["/usr/local/sbin/healthcheck"]
 
-COPY ./src/branding.txt /etc/s6-overlay/s6-rc.d/init-adduser/branding
+COPY ./src/branding.txt /etc/s6-overlay/s6-rc.d/init-adduser/branding
 
 # Highly experimental S3 FUSE variant. Published only under the
 # *-experimental-s3 tag family; the standard image above (the default

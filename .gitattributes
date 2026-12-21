@@ -1,3 +1,9 @@
+# Every tracked file is text with LF endings. CRLF in shell scripts,
+# s6 run files, expect scripts or Dockerfiles breaks execution inside
+# the Linux image, and CI now fails on it instead of mutating the tree
+# with dos2unix. Normalise on commit and check out LF everywhere.
+* text=auto eol=lf
+
 # Get Github to parse some scripts correctly.
 run_include linguist-language=Shell
 run linguist-language=Shell
