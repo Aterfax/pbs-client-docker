@@ -105,6 +105,35 @@ if [[ -n "${HEALTHCHECKSHOSTNAME// }" && -n "${HEALTHCHECKSUUID// }" ]]; then
     export HEALTHCHECKSURL
 fi
 
+# Webhook configuration is validated here so a typo fails loudly at
+# startup instead of silently never notifying. The URL itself is
+# never printed: it may contain a secret token.
+if [ -n "${WEBHOOK_URL:-}" ]; then
+    case "$WEBHOOK_URL" in
+        http://*|https://*) ;;
+        *)
+            echo "Error: WEBHOOK_URL must start with http:// or https://."
+            exit 1
+            ;;
+    esac
+    case "$WEBHOOK_URL" in
+        *[[:space:]]*)
+            echo "Error: WEBHOOK_URL must not contain whitespace."
+            exit 1
+            ;;
+    esac
+    for v in WEBHOOK_ON_SUCCESS WEBHOOK_ON_FAILURE; do
+        if [ -n "${!v:-}" ] && [ "${!v}" != "0" ] && [ "${!v}" != "1" ]; then
+            echo "Error: $v must be 0 or 1."
+            exit 1
+        fi
+    done
+    if [ -n "${WEBHOOK_TIMEOUT_SECONDS:-}" ] && ! [[ "$WEBHOOK_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]]; then
+        echo "Error: WEBHOOK_TIMEOUT_SECONDS must be a positive whole number."
+        exit 1
+    fi
+fi
+
 export PBS_REPOSITORY="${PBS_USER}@${PBS_ENDPOINT}:${PBS_DATASTORE}"
 
 # Timeout value must be a positive whole number if set

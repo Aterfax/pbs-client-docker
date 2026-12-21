@@ -39,6 +39,8 @@ helpers=(
     restore-backup
     pbs-helpers
     send-mail-notification
+    send-webhook-notification
+    test-notification
     helper-common-functions
     logger_function
     cron-validation-functions
@@ -107,9 +109,15 @@ Status and information:
                          backup status.
   pbs-helpers            This list. pbs-helpers HELPER shows HELPER's help.
 
+Notifications:
+  test-notification      Send a TEST webhook to verify WEBHOOK_URL setup.
+
 Internal, not normally run by hand:
   send-mail-notification Queue a backup success/failure email (called by
                          the backup service).
+  send-webhook-notification
+                         POST a backup success/failure webhook (called
+                         by the backup service).
 
 The snapshot helpers show only this container's hostname's snapshots
 by default; use --all or --backup-id ID for snapshots made under
