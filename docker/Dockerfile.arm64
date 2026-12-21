@@ -4,7 +4,7 @@
 
 # Named stage so Dependabot's docker updater, which only reads FROM
 # lines, proposes rclone pin bumps. Keep in sync in both Dockerfiles.
-FROM rclone/rclone:1.71.0 AS rclone
+FROM rclone/rclone:1.76.1 AS rclone
 
 FROM ghcr.io/linuxserver/baseimage-debian:trixie AS base
 
