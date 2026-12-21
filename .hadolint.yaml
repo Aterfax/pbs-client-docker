@@ -1,0 +1,10 @@
+# Hadolint configuration. CI runs hadolint over both Dockerfiles and
+# fails on warnings and above.
+failure-threshold: warning
+ignored:
+  # DL3008: pin apt package versions. Deliberately not pinned: the
+  # images are rebuilt weekly and on every push precisely so the
+  # bundled client and base packages track the latest Debian trixie
+  # and Proxmox repository versions. Pinning would silently freeze
+  # security updates until someone remembered to bump the pins.
+  - DL3008

@@ -13,14 +13,14 @@ LABEL maintainer="Aterfax"
 # Install runtime dependencies
 # jq, curl and hostname are used by the helper scripts and healthchecks;
 # install them explicitly rather than relying on the base image.
-RUN apt-get update && apt-get install -y wget cron expect nullmailer bsd-mailx ca-certificates curl jq hostname qrencode libfuse3-4 && \
+RUN apt-get update && apt-get install -y --no-install-recommends wget cron expect nullmailer bsd-mailx ca-certificates curl jq hostname qrencode libfuse3-4 && \
     rm -rf /var/lib/apt/lists/*
 
 # Copy the locally-built ARM64 packages from host (to be provided by workflow)
 COPY ./packages/*.deb /tmp/
 
 # Install the ARM64 packages
-RUN dpkg -i /tmp/proxmox-backup-client_*.deb || apt-get -f install -y && rm -rf /tmp/*
+RUN dpkg -i /tmp/proxmox-backup-client_*.deb || apt-get -f install -y --no-install-recommends && rm -rf /tmp/*
 
 # Create backup mount point
 RUN mkdir /backups
@@ -69,7 +69,7 @@ COPY ./src/branding.txt /etc/s6-overlay/s6-rc.d/init-adduser/branding
 # --target experimental-s3. rclone is pinned; the multi-arch image
 # resolves to the build platform.
 FROM base AS experimental-s3
-RUN apt-get update && apt-get install -y fuse3 && \
+RUN apt-get update && apt-get install -y --no-install-recommends fuse3 && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=rclone /usr/local/bin/rclone /usr/local/bin/rclone
 LABEL org.opencontainers.image.title="pbs-client (experimental S3 FUSE variant)"

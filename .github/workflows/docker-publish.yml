@@ -40,9 +40,6 @@ jobs:
           submodules: recursive
           persist-credentials: false
 
-      - name: Force permissions fix
-        run: sudo apt-get update && sudo apt-get install dos2unix -y && cd docker && bash dos2unix.sh
-
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
 
