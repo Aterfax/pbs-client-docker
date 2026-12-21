@@ -43,6 +43,8 @@ jobs:
 
       - name: Test helper scripts.
         run: bash docker/src/tests/test-helpers.sh
+      - name: Healthcheck tests
+        run: bash docker/src/tests/test-healthcheck.sh
 
       - name: Test S3 FUSE mount include.
         run: bash docker/src/tests/test-s3-mount.sh
@@ -76,7 +78,7 @@ jobs:
         run: |
           docker run --rm --entrypoint proxmox-backup-client pbs-client:test version
           docker run --rm --entrypoint /bin/bash pbs-client:test -c \
-            'mkdir -p /run/s6/container_environment && command -v jq curl hostname >/dev/null && for h in backupnow lastbackup list-all-backups list-all-backup-files list-backup-files restore-backup send-mail-notification pbs-helpers helper-common-functions logger_function cron-validation-functions; do test -x /usr/local/sbin/$h && /usr/local/sbin/$h --help >/dev/null || { echo "helper $h failed"; exit 1; }; done && pbs-helpers >/dev/null && pbs-helpers restore-backup >/dev/null'
+            'mkdir -p /run/s6/container_environment && command -v jq curl hostname >/dev/null && for h in backupnow lastbackup healthcheck list-all-backups list-all-backup-files list-backup-files restore-backup send-mail-notification pbs-helpers helper-common-functions logger_function cron-validation-functions; do test -x /usr/local/sbin/$h && /usr/local/sbin/$h --help >/dev/null || { echo "helper $h failed"; exit 1; }; done && pbs-helpers >/dev/null && pbs-helpers restore-backup >/dev/null'
           docker run --rm --entrypoint /bin/bash pbs-client:test -c \
             'openssl list -tls1_3 -tls-groups | grep -qw X25519MLKEM768'
           # The standard image must not contain the experimental S3

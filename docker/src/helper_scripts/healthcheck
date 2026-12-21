@@ -1,0 +1,137 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+
+# =============================================================================
+# healthcheck: Docker HEALTHCHECK probe for this container.
+#
+# Reports two different things, deliberately with different exit codes:
+#
+# - Container health: is the cron scheduler running? If not, the
+#   container is broken and restarting it is the right response, so
+#   this exits 1 and Docker marks the container unhealthy.
+# - Last backup status: when the last successful backup finished, or
+#   that none has yet. A failed or stale backup is reported in the
+#   output (visible in `docker inspect`) but does NOT make the
+#   container unhealthy by default: restarting the container does not
+#   fix a failing backup, and orchestrators that restart unhealthy
+#   containers would loop. Set HEALTHCHECK_STALE_BACKUP_FAILS=1 to
+#   opt in to failing when the last success is older than
+#   HEALTHCHECK_MAX_BACKUP_AGE_HOURS (default 48) or missing.
+#
+# Run with --help for full usage.
+# =============================================================================
+
+usage() {
+    cat <<'EOF'
+Usage: healthcheck
+
+Docker HEALTHCHECK probe. Prints the container scheduler status and
+the last successful backup time, for example:
+
+    cron: running
+    last successful backup: 2026-01-01 14:35:01 (3h ago)
+
+Exit status is 1 only if the cron scheduler is not running, meaning
+the container itself is broken. A failed, stale or missing backup is
+reported in the output but still exits 0, so an orchestrator will not
+restart the container over a backup problem a restart cannot fix.
+
+Environment:
+  HEALTHCHECK_STALE_BACKUP_FAILS   Set to 1 to also exit 1 when the
+                                   last successful backup is stale or
+                                   missing. Default 0.
+  HEALTHCHECK_MAX_BACKUP_AGE_HOURS Age in hours after which the last
+                                   success counts as stale. Default 48.
+
+Options:
+  -h, --help         Show this help and exit.
+Any other argument is an error.
+
+Run inside the container, e.g.: docker exec -it pbs-client healthcheck
+See also: pbs-helpers, lastbackup, backupnow.
+EOF
+}
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+esac
+if [ "$#" -ne 0 ]; then
+    echo "Error: healthcheck takes no arguments, got: $*" >&2
+    echo >&2
+    usage >&2
+    exit 2
+fi
+
+# The overrides exist for the regression tests; production reads the
+# markers the backup service writes and scans /proc for cron.
+lastrunfile="${PBS_CLIENT_LAST_SUCCESS_FILE:-/tmp/pbs_client_lastrun}"
+proc_dir="${PBS_CLIENT_PROC_DIR:-/proc}"
+max_age_hours="${HEALTHCHECK_MAX_BACKUP_AGE_HOURS:-48}"
+case "$max_age_hours" in
+    ''|*[!0-9]*)
+        echo "Warning: HEALTHCHECK_MAX_BACKUP_AGE_HOURS '${max_age_hours}' is not a whole number, using 48."
+        max_age_hours=48
+        ;;
+esac
+
+# Container health: the cron scheduler is the one long-running process
+# whose absence means scheduled backups silently stop. Scan /proc
+# directly; procps is not guaranteed to be installed.
+cron_running=0
+for comm in "${proc_dir}"/[0-9]*/comm; do
+    [ -r "$comm" ] || continue
+    if [ "$(cat "$comm" 2>/dev/null)" = "cron" ]; then
+        cron_running=1
+        break
+    fi
+done
+
+if [ "$cron_running" -eq 1 ]; then
+    echo "cron: running"
+else
+    echo "cron: NOT RUNNING (scheduled backups will not happen)"
+fi
+
+# Last backup status. The marker holds local time as written by the
+# backup service; parse it back with date for the age.
+stale=0
+if [ -s "$lastrunfile" ]; then
+    stamp="$(cat "$lastrunfile" 2>/dev/null)"
+    stamp_epoch="$(date -d "$stamp" +%s 2>/dev/null || echo "")"
+    if [ -n "$stamp_epoch" ]; then
+        age_seconds=$(( $(date +%s) - stamp_epoch ))
+        [ "$age_seconds" -lt 0 ] && age_seconds=0
+        age_hours=$(( age_seconds / 3600 ))
+        echo "last successful backup: ${stamp} (${age_hours}h ago)"
+        [ "$age_hours" -gt "$max_age_hours" ] && stale=1
+    else
+        echo "last successful backup: ${stamp} (age unknown)"
+        stale=1
+    fi
+else
+    echo "last successful backup: none since container start"
+    stale=1
+fi
+
+if [ "$stale" -eq 1 ]; then
+    if [ "${HEALTHCHECK_STALE_BACKUP_FAILS:-0}" = "1" ]; then
+        echo "backup status: stale (older than ${max_age_hours}h or missing), failing as HEALTHCHECK_STALE_BACKUP_FAILS=1"
+    else
+        echo "backup status: stale (older than ${max_age_hours}h or missing); not failing the healthcheck, a restart would not fix the backup"
+    fi
+else
+    echo "backup status: ok"
+fi
+
+# Only a broken container fails the probe, unless the operator opted
+# in to stale backups failing it too.
+if [ "$cron_running" -ne 1 ]; then
+    exit 1
+fi
+if [ "$stale" -eq 1 ] && [ "${HEALTHCHECK_STALE_BACKUP_FAILS:-0}" = "1" ]; then
+    exit 1
+fi
+exit 0

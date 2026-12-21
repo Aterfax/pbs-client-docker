@@ -57,6 +57,14 @@ RUN touch etc/s6-overlay/s6-rc.d/user/contents.d/nullmailer-service
 COPY ./src/helper_scripts/* /usr/local/sbin/
 RUN chmod +x /usr/local/sbin/*
 
+# The probe fails only when the container itself is broken
+# (cron not running). A failed or stale backup is reported
+# in the healthcheck output but does not mark the container
+# unhealthy, so orchestrators do not restart it over a
+# backup problem a restart cannot fix.
+HEALTHCHECK --interval=1m --timeout=10s --start-period=2m --retries=3 \
+    CMD ["/usr/local/sbin/healthcheck"]
+
 COPY ./src/branding.txt /etc/s6-overlay/s6-rc.d/init-adduser/branding
 
 # Highly experimental S3 FUSE variant. Published only under the
