@@ -136,6 +136,8 @@ setup_case() {
     export EMAIL_ON_FAILURE="1"
     export PRE_HOOK_DIR=""
     export POST_HOOK_DIR=""
+    export PRE_HOOKS_MUST_SUCCEED="1"
+    export PBS_CLIENT_LOCK_FILE="${CASE_DIR}/backup.lock"
     export CRON_BACKUP_ONLY="0"
     export STUB_EXIT="0"
     export STUB_CURL_FAIL_START="0"
@@ -311,6 +313,76 @@ assert_file_absent_or_empty "$CLIENT_LOG" "backup client not invoked on mount fa
 assert_file_contains "$MAIL_LOG" "MAIL:FAILURE" "failure email sent on mount failure"
 assert_file_contains "$CURL_LOG" "/1" "healthcheck finish ping sent on mount failure"
 assert_file_absent_or_empty "$SUCCESS" "last-success marker not updated on mount failure"
+
+echo "=== failing pre-hook blocks the backup with failure signalling ==="
+setup_case prehook-fail
+mkdir -p "${BACKUPS}/data1"
+make_pre_hook
+cat > "${CASE_DIR}/pre.d/000-hook.sh" <<'HOOK'
+#!/usr/bin/env bash
+echo "dump failed" >&2
+exit 3
+HOOK
+chmod +x "${CASE_DIR}/pre.d/000-hook.sh"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "1" "$rc" "blocked backup exits non-zero"
+assert_file_absent_or_empty "$CLIENT_LOG" "backup client not invoked after pre-hook failure"
+assert_file_contains "$OUT" "pre-backup hook failed with exit code 3" "pre-hook failure explained"
+assert_file_contains "$MAIL_LOG" "MAIL:FAILURE" "failure email sent on pre-hook failure"
+assert_file_contains "$CURL_LOG" "/1" "healthcheck finish ping sent on pre-hook failure"
+assert_file_absent_or_empty "$SUCCESS" "last-success marker not updated on pre-hook failure"
+
+echo "=== PRE_HOOKS_MUST_SUCCEED=0 overrides pre-hook blocking ==="
+setup_case prehook-override
+mkdir -p "${BACKUPS}/data1"
+make_pre_hook
+cat > "${CASE_DIR}/pre.d/000-hook.sh" <<'HOOK'
+#!/usr/bin/env bash
+exit 3
+HOOK
+chmod +x "${CASE_DIR}/pre.d/000-hook.sh"
+export PRE_HOOKS_MUST_SUCCEED="0"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "backup proceeds despite pre-hook failure when overridden"
+assert_file_contains "$CLIENT_LOG" "ARG:backup" "backup client invoked when overridden"
+assert_file_contains "$OUT" "PRE_HOOKS_MUST_SUCCEED=0" "override warning logged"
+assert_file_nonempty "$SUCCESS" "last-success marker written when overridden"
+
+echo "=== contended backup lock exits 75 without failure signalling ==="
+setup_case lock-held
+mkdir -p "${BACKUPS}/data1"
+export STUB_EXIT="0"
+exec 9>"${CASE_DIR}/backup.lock"
+flock -x 9
+rc="$(run_backup)"
+assert_eq "75" "$rc" "contended run exits 75"
+assert_file_absent_or_empty "$CLIENT_LOG" "backup client not invoked while lock held"
+assert_file_absent_or_empty "$MAIL_LOG" "no failure email while another backup runs"
+assert_file_absent_or_empty "$CURL_LOG" "no healthcheck pings while another backup runs"
+assert_file_contains "$OUT" "already in progress" "lock contention explained"
+flock -u 9
+exec 9>&-
+rc="$(run_backup)"
+assert_eq "0" "$rc" "backup runs once the lock is released"
+assert_file_contains "$CLIENT_LOG" "ARG:backup" "backup client invoked after lock release"
+
+echo "=== failing post-hook does not change a successful backup ==="
+setup_case posthook-fail
+mkdir -p "${BACKUPS}/data1"
+mkdir -p "${CASE_DIR}/post.d"
+cat > "${CASE_DIR}/post.d/000-hook.sh" <<'HOOK'
+#!/usr/bin/env bash
+exit 4
+HOOK
+chmod +x "${CASE_DIR}/post.d/000-hook.sh"
+export POST_HOOK_DIR="${CASE_DIR}/post.d"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "post-hook failure does not fail the backup"
+assert_file_nonempty "$SUCCESS" "last-success marker written despite post-hook failure"
+assert_file_contains "$MAIL_LOG" "MAIL:SUCCESS" "success email sent despite post-hook failure"
 
 echo
 if [ "$failures" -eq 0 ]; then

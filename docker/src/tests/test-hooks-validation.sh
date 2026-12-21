@@ -108,7 +108,7 @@ cleanup_tmp "$tmp"
 
 
 ########################################
-print_test "failing hook does not propagate failure"
+print_test "failing hook returns its exit code to the caller"
 
 tmp=$(create_tmp)
 
@@ -124,7 +124,7 @@ run_hook_dir "$tmp"
 rc=$?
 set -e
 
-assert_equals 0 "$rc"
+assert_equals 1 "$rc"
 
 cleanup_tmp "$tmp"
 
@@ -143,7 +143,11 @@ chmod +x "$tmp/sleep.sh"
 
 export HOOK_TIMEOUT=1
 
+set +e
 output=$(run_hook_dir "$tmp")
+rc=$?
+set -e
+assert_equals 124 "$rc"
 
 echo "$output"
 

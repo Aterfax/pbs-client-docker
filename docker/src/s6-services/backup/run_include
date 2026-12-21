@@ -54,12 +54,44 @@ first_run=0
 # opts to allow the first backup, or on every run after the first.
 if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
 
+    # One backup at a time, whatever started it: cron firing during a
+    # long backup, or backupnow during a cron run, must not run a
+    # second client against the same backup group. The lock is held
+    # for the whole run via the open file descriptor and released on
+    # exit. A contended run exits 75 (EX_TEMPFAIL) without failure
+    # email or healthcheck finish ping: a backup is in progress, not
+    # failed, and signalling failure would be a false alarm.
+    lockfile="${PBS_CLIENT_LOCK_FILE:-/tmp/pbs_client_backup.lock}"
+    exec 8>"${lockfile}" || {
+        echo "Error: cannot open backup lock file ${lockfile}. Backup not attempted."
+        exit 1
+    }
+    if ! flock -n 8; then
+        echo "Another backup run is already in progress; not starting a second one."
+        exit 75
+    fi
+
     # Mark the attempt up front so scheduled backups still run even if
     # this attempt fails or dies part way through.
     touch "${attemptfile}"
 
-    # Run pre backup user hooks
-    [ -n "$PRE_HOOK_DIR" ] && run_hook_dir "$PRE_HOOK_DIR"
+    # Run pre backup user hooks. A failing pre-hook blocks the backup
+    # by default: hooks typically prepare the data (database dumps,
+    # snapshots), so backing up after one failed would capture stale
+    # or partial data and report success. Set
+    # PRE_HOOKS_MUST_SUCCEED=0 to override and back up anyway.
+    PRE_HOOK_ERROR=""
+    if [ -n "$PRE_HOOK_DIR" ]; then
+        run_hook_dir "$PRE_HOOK_DIR"
+        pre_hook_rc=$?
+        if [ "${pre_hook_rc}" -ne 0 ]; then
+            if [ "${PRE_HOOKS_MUST_SUCCEED:-1}" = "0" ]; then
+                echo "Warning: pre-backup hook failed with exit code ${pre_hook_rc}, continuing because PRE_HOOKS_MUST_SUCCEED=0."
+            else
+                PRE_HOOK_ERROR="pre-backup hook failed with exit code ${pre_hook_rc}"
+            fi
+        fi
+    fi
 
     # Mount any configured S3 sources read-only under BACKUPS_DIR so the
     # discovery below picks them up as normal backup targets. A mount
@@ -179,6 +211,10 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
         # below still fires so the operator finds out.
         echo "Error: backup directory name collision: ${COLLISION}."
         echo "Rename one of the directories so their archive names differ. Backup not attempted."
+        BACKUP_EXIT_CODE=1
+    elif [ -n "$PRE_HOOK_ERROR" ]; then
+        echo "Error: ${PRE_HOOK_ERROR}. Backup not attempted."
+        echo "Fix the hook, or set PRE_HOOKS_MUST_SUCCEED=0 to back up despite pre-hook failures."
         BACKUP_EXIT_CODE=1
     elif [ -n "$S3_MOUNT_ERROR" ]; then
         echo "Error: ${S3_MOUNT_ERROR}. Backup not attempted."
