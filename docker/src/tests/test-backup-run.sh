@@ -39,7 +39,13 @@ echo "MAIL:$1" >> "$STUB_MAIL_LOG"
 exit 0
 EOF
 
-chmod +x "${STUB_BIN}/proxmox-backup-client" "${STUB_BIN}/curl" "${STUB_BIN}/send-mail-notification"
+cat > "${STUB_BIN}/send-webhook-notification" <<'EOF'
+#!/bin/bash
+echo "WEBHOOK:$1" >> "$STUB_WEBHOOK_LOG"
+exit "${STUB_WEBHOOK_EXIT:-0}"
+EOF
+
+chmod +x "${STUB_BIN}/proxmox-backup-client" "${STUB_BIN}/curl" "${STUB_BIN}/send-mail-notification" "${STUB_BIN}/send-webhook-notification"
 
 # Stubs for the S3 FUSE mount path: mounts are marker files in STUB_STATE.
 cat > "${STUB_BIN}/rclone" <<'EOF'
@@ -114,6 +120,7 @@ setup_case() {
     CLIENT_LOG="${CASE_DIR}/client.log"
     CURL_LOG="${CASE_DIR}/curl.log"
     MAIL_LOG="${CASE_DIR}/mail.log"
+    WEBHOOK_LOG="${CASE_DIR}/webhook.log"
     OUT="${CASE_DIR}/out.log"
     mkdir -p "$BACKUPS"
     export PBS_CLIENT_BACKUPS_DIR="$BACKUPS"
@@ -122,6 +129,11 @@ setup_case() {
     export STUB_CLIENT_LOG="$CLIENT_LOG"
     export STUB_CURL_LOG="$CURL_LOG"
     export STUB_MAIL_LOG="$MAIL_LOG"
+    export STUB_WEBHOOK_LOG="$WEBHOOK_LOG"
+    export STUB_WEBHOOK_EXIT="0"
+    export WEBHOOK_URL=""
+    export WEBHOOK_ON_SUCCESS="0"
+    export WEBHOOK_ON_FAILURE="1"
     export PBS_USER="backup@pbs"
     export PBS_ENDPOINT="pbs.example.invalid"
     export PBS_DATASTORE="test-datastore"
@@ -383,6 +395,38 @@ rc="$(run_backup)"
 assert_eq "0" "$rc" "post-hook failure does not fail the backup"
 assert_file_nonempty "$SUCCESS" "last-success marker written despite post-hook failure"
 assert_file_contains "$MAIL_LOG" "MAIL:SUCCESS" "success email sent despite post-hook failure"
+
+echo "=== webhook failure notification on backup failure, success off by default ==="
+setup_case webhook-fail
+mkdir -p "${BACKUPS}/data1"
+export WEBHOOK_URL="https://hooks.example.invalid/hook"
+export STUB_EXIT="7"
+rc="$(run_backup)"
+assert_eq "7" "$rc" "exit code is the backup exit code"
+assert_file_contains "$WEBHOOK_LOG" "WEBHOOK:FAILURE" "failure webhook sent"
+assert_file_contains "$CURL_LOG" "/7" "healthcheck finish ping still sent"
+
+setup_case webhook-success-off
+mkdir -p "${BACKUPS}/data1"
+export WEBHOOK_URL="https://hooks.example.invalid/hook"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "success exits 0"
+assert_file_absent_or_empty "$WEBHOOK_LOG" "no success webhook by default"
+
+echo "=== webhook success opt-in, and webhook failure never fails the backup ==="
+setup_case webhook-success-on-down
+mkdir -p "${BACKUPS}/data1"
+export WEBHOOK_URL="https://hooks.example.invalid/hook"
+export WEBHOOK_ON_SUCCESS="1"
+export STUB_WEBHOOK_EXIT="7"
+export STUB_EXIT="0"
+rc="$(run_backup)"
+assert_eq "0" "$rc" "webhook delivery failure does not fail the backup"
+assert_file_contains "$WEBHOOK_LOG" "WEBHOOK:SUCCESS" "success webhook attempted when opted in"
+assert_file_contains "$OUT" "Warning: failed to send success webhook" "webhook failure logged as warning"
+assert_file_contains "$CURL_LOG" "/0" "healthcheck finish ping still sent after webhook failure"
+assert_file_nonempty "$SUCCESS" "last-success marker written despite webhook failure"
 
 echo
 if [ "$failures" -eq 0 ]; then

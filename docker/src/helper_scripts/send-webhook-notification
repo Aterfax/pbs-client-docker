@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+
+# =============================================================================
+# send-webhook-notification: POST a backup success/failure webhook.
+#
+# Internal helper called by the backup service after each backup when
+# WEBHOOK_URL is set and WEBHOOK_ON_SUCCESS / WEBHOOK_ON_FAILURE allow
+# it. Running it by hand sends a notification with the given status,
+# which is also how test-notification verifies the setup. Run with
+# --help for full usage.
+# =============================================================================
+
+usage() {
+    cat <<'EOF'
+Usage: send-webhook-notification SUCCESS|FAILURE|TEST
+
+Internal helper: POST a webhook notification that a backup succeeded
+or failed. The backup service calls this after each backup when
+WEBHOOK_URL is set and WEBHOOK_ON_SUCCESS / WEBHOOK_ON_FAILURE allow
+it. Running it by hand sends a notification with the given status;
+TEST is for verifying the setup without running a backup (see also
+test-notification).
+
+Configuration (environment):
+  WEBHOOK_URL            Endpoint to POST to. Unset disables webhooks
+                         and this helper exits 0 doing nothing. The URL
+                         may contain a secret token; it is never logged
+                         and is passed to curl via its config on stdin,
+                         not on the command line.
+  WEBHOOK_ON_SUCCESS     1 to notify on success (default 0).
+  WEBHOOK_ON_FAILURE     1 to notify on failure (default 1).
+  WEBHOOK_TEMPLATE       Optional payload template. Placeholders:
+                         {status} {hostname} {datastore} {namespace}
+                         {timestamp} {duration_seconds} {message}
+                         Without a template a JSON object with those
+                         fields is sent.
+  WEBHOOK_CONTENT_TYPE   Content-Type header. Default application/json
+                         without a template, text/plain with one.
+                         For Slack/Discord-style endpoints use a JSON
+                         template, e.g. {"text":"{message}"} for Slack
+                         or {"content":"{message}"} for Discord, with
+                         WEBHOOK_CONTENT_TYPE=application/json. For
+                         ntfy a plain template such as "{message}" is
+                         enough. Gotify expects JSON with message and
+                         title fields and its token in the URL or an
+                         X-Gotify-Key header (see WEBHOOK_AUTH_HEADER).
+  WEBHOOK_AUTH_HEADER    Optional extra header line, for example
+                         "Authorization: Bearer <token>". Never logged.
+  WEBHOOK_TIMEOUT_SECONDS  Whole seconds to wait (default 10). One
+                         attempt only, no retries: a dead endpoint must
+                         not delay the backup run or its other
+                         notifications.
+
+A webhook failure is reported by exit status and a log line that
+never contains the URL or header; the backup service logs it as a
+warning and never lets it change the backup outcome.
+
+Options:
+  -h, --help         Show this help and exit. Nothing is sent.
+Any other argument, or a status other than SUCCESS, FAILURE or TEST,
+is an error and nothing is sent.
+
+Exit status is 0 if the webhook was delivered (2xx response) or
+webhooks are not configured, non-zero if delivery failed.
+
+See also: test-notification, send-mail-notification, pbs-helpers.
+EOF
+}
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+esac
+
+if [ "$#" -ne 1 ]; then
+    echo "Error: send-webhook-notification takes exactly one argument, SUCCESS, FAILURE or TEST." >&2
+    echo >&2
+    usage >&2
+    exit 2
+fi
+
+STATUS="$1"
+case "$STATUS" in
+    SUCCESS|FAILURE|TEST) ;;
+    *)
+        echo "Error: invalid status '$STATUS'; expected SUCCESS, FAILURE or TEST." >&2
+        exit 2
+        ;;
+esac
+
+# Exit silently if webhooks are not configured.
+[ -z "${WEBHOOK_URL:-}" ] && exit 0
+
+case "$WEBHOOK_URL" in
+    http://*|https://*) ;;
+    *)
+        echo "Error: WEBHOOK_URL must start with http:// or https://." >&2
+        exit 1
+        ;;
+esac
+case "$WEBHOOK_URL" in
+    *[[:space:]]*)
+        echo "Error: WEBHOOK_URL must not contain whitespace." >&2
+        exit 1
+        ;;
+esac
+
+timeout="${WEBHOOK_TIMEOUT_SECONDS:-10}"
+if ! [[ "$timeout" =~ ^[0-9]+$ ]] || [ "$timeout" -eq 0 ]; then
+    echo "Error: WEBHOOK_TIMEOUT_SECONDS must be a positive whole number." >&2
+    exit 1
+fi
+
+HOSTNAME="$(hostname 2>/dev/null || echo unknown)"
+timestamp="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+duration="${PBS_BACKUP_DURATION_SECONDS:-}"
+[[ "$duration" =~ ^[0-9]+$ ]] || duration=""
+namespace="${PBS_DATASTORE_NS:-${PBS_NAMESPACE:-}}"
+
+case "$STATUS" in
+    SUCCESS) message="PBS backup succeeded on ${HOSTNAME}" ;;
+    FAILURE) message="PBS backup FAILED on ${HOSTNAME}" ;;
+    TEST)    message="PBS webhook test notification from ${HOSTNAME}" ;;
+esac
+[ -n "${PBS_DATASTORE:-}" ] && message="${message} (datastore ${PBS_DATASTORE}${namespace:+, namespace ${namespace}})"
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\t'/\\t}"
+    printf '%s' "$s"
+}
+
+if [ -n "${WEBHOOK_TEMPLATE:-}" ]; then
+    content_type="${WEBHOOK_CONTENT_TYPE:-text/plain}"
+    # Escape substituted values when the payload claims to be JSON so a
+    # quote in a hostname or datastore cannot break the template.
+    esc() { if [ "$content_type" = "application/json" ]; then json_escape "$1"; else printf '%s' "$1"; fi; }
+    payload="$WEBHOOK_TEMPLATE"
+    payload="${payload//\{status\}/$(esc "$STATUS")}"
+    payload="${payload//\{hostname\}/$(esc "$HOSTNAME")}"
+    payload="${payload//\{datastore\}/$(esc "${PBS_DATASTORE:-}")}"
+    payload="${payload//\{namespace\}/$(esc "$namespace")}"
+    payload="${payload//\{timestamp\}/$(esc "$timestamp")}"
+    payload="${payload//\{duration_seconds\}/$duration}"
+    payload="${payload//\{message\}/$(esc "$message")}"
+else
+    content_type="${WEBHOOK_CONTENT_TYPE:-application/json}"
+    duration_json="${duration:-null}"
+    payload="$(printf '{"status":"%s","hostname":"%s","datastore":"%s","namespace":"%s","timestamp":"%s","duration_seconds":%s,"message":"%s"}' \
+        "$(json_escape "$STATUS")" "$(json_escape "$HOSTNAME")" \
+        "$(json_escape "${PBS_DATASTORE:-}")" "$(json_escape "$namespace")" \
+        "$(json_escape "$timestamp")" "$duration_json" "$(json_escape "$message")")"
+fi
+
+# URL and auth header go to curl via config on stdin so neither appears
+# in the process list or in any log line. The payload is data, not a
+# secret, but it also travels via stdin for the same reason. The
+# override exists for the tests.
+curl_bin="${PBS_CLIENT_CURL:-curl}"
+( umask 077; {
+    printf 'url = "%s"\n' "${WEBHOOK_URL//\"/\\\"}"
+    printf 'request = "POST"\n'
+    printf 'header = "Content-Type: %s"\n' "${content_type//\"/\\\"}"
+    if [ -n "${WEBHOOK_AUTH_HEADER:-}" ]; then
+        printf 'header = "%s"\n' "${WEBHOOK_AUTH_HEADER//\"/\\\"}"
+    fi
+    printf 'data-binary = "@-"\n'
+    printf 'max-time = %s\n' "$timeout"
+    printf 'fail\nsilent\nshow-error\noutput = "/dev/null"\n'
+} > /tmp/.pbs-webhook-curl-config.$$ )
+trap 'rm -f /tmp/.pbs-webhook-curl-config.$$' EXIT
+
+if printf '%s' "$payload" | "$curl_bin" -K /tmp/.pbs-webhook-curl-config.$$; then
+    echo "Webhook notification sent successfully for status: ${STATUS}"
+    exit 0
+else
+    rc=$?
+    echo "Error: failed to send webhook notification for status: ${STATUS} (curl exit code: ${rc})" >&2
+    exit "$rc"
+fi

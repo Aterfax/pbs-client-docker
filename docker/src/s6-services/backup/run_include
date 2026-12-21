@@ -198,6 +198,8 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
         printf '\n\n'
     fi
 
+    backup_start_epoch="$(date +%s)"
+
     # A failed start ping must not abort the backup itself.
     if [ -n "$HEALTHCHECKSURL" ]; then
         curl -fsS -m 10 --retry 5 -o /dev/null "${HEALTHCHECKSURL}/start" \
@@ -263,6 +265,26 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
                 "$SEND_MAIL" "FAILURE" || echo "Warning: failed to queue failure email notification."
             fi
         fi
+    fi
+
+    # Generic webhook notification, mirroring the email toggles. A
+    # webhook failure is logged but never changes the backup outcome
+    # or blocks the healthchecks finish ping below.
+    if [ -n "${WEBHOOK_URL:-}" ]; then
+        SEND_WEBHOOK="$(command -v send-webhook-notification || echo /usr/local/sbin/send-webhook-notification)"
+        export PBS_BACKUP_DURATION_SECONDS="$(( $(date +%s) - backup_start_epoch ))"
+        if [ "${BACKUP_EXIT_CODE}" -eq 0 ]; then
+            if [ "${WEBHOOK_ON_SUCCESS:-0}" = "1" ]; then
+                echo "Sending webhook to confirm successful backup."
+                "$SEND_WEBHOOK" "SUCCESS" || echo "Warning: failed to send success webhook notification."
+            fi
+        else
+            if [ "${WEBHOOK_ON_FAILURE:-1}" = "1" ]; then
+                echo "Sending webhook to confirm unsuccessful backup."
+                "$SEND_WEBHOOK" "FAILURE" || echo "Warning: failed to send failure webhook notification."
+            fi
+        fi
+        unset PBS_BACKUP_DURATION_SECONDS
     fi
 
     if [ -n "$HEALTHCHECKSURL" ]; then

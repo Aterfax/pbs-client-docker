@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+
+# =============================================================================
+# test-notification: verify webhook notification setup without a backup.
+# =============================================================================
+
+usage() {
+    cat <<'EOF'
+Usage: test-notification
+
+Send a TEST webhook notification using the current WEBHOOK_URL
+configuration, so the endpoint, template and auth header can be
+verified without running a backup. Exits non-zero if WEBHOOK_URL is
+not set or delivery fails.
+
+To test email instead, run: send-mail-notification SUCCESS
+(that queues a real email with that status).
+
+Options:
+  -h, --help         Show this help and exit. Nothing is sent.
+Any other argument is an error and nothing is sent.
+
+See also: send-webhook-notification, pbs-helpers.
+EOF
+}
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+esac
+
+if [ "$#" -ne 0 ]; then
+    echo "Error: test-notification takes no arguments." >&2
+    echo >&2
+    usage >&2
+    exit 2
+fi
+
+if [ -z "${WEBHOOK_URL:-}" ]; then
+    echo "Error: WEBHOOK_URL is not set; no webhook is configured to test." >&2
+    exit 1
+fi
+
+SEND_WEBHOOK="$(command -v send-webhook-notification || echo /usr/local/sbin/send-webhook-notification)"
+# In the repo tests the sibling script is used, never PATH.
+sibling="$(dirname "${BASH_SOURCE[0]}")/send-webhook-notification"
+[ -f "$sibling" ] && SEND_WEBHOOK="$sibling"
+
+exec bash "$SEND_WEBHOOK" TEST

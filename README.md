@@ -212,6 +212,13 @@ The following environment variables can be configured to customize the behavior 
 | **SMTP_STARTTLS**                     | `false`                                | `true` or `false`                  | Optional: Use STARTTLS for SMTP.                                     |
 | **EMAIL_ON_SUCCESS**                  | `0`                                    | `0` or `1`                         | Optional: Send email if backup succeeds.                             |
 | **EMAIL_ON_FAILURE**                  | `1`                                    | `0` or `1`                         | Optional: Send email if backup fails.                                |
+| **WEBHOOK_URL**                      | *(unset)*                              | Valid `http://` or `https://` URL  | Optional: POST a webhook notification after each backup. May contain a secret token; it is never logged. See the webhook section below. |
+| **WEBHOOK_ON_SUCCESS**               | `0`                                    | `0` or `1`                         | Optional: Send webhook if backup succeeds.                           |
+| **WEBHOOK_ON_FAILURE**               | `1`                                    | `0` or `1`                         | Optional: Send webhook if backup fails.                              |
+| **WEBHOOK_TEMPLATE**                 | *(unset)*                              | Template string                    | Optional: Payload template with `{status}`, `{hostname}`, `{datastore}`, `{namespace}`, `{timestamp}`, `{duration_seconds}` and `{message}` placeholders. Default is a JSON object with those fields. |
+| **WEBHOOK_CONTENT_TYPE**             | `application/json` / `text/plain`      | MIME type                          | Optional: Content-Type for the webhook POST. Defaults to JSON without a template, plain text with one. |
+| **WEBHOOK_AUTH_HEADER**              | *(unset)*                              | Header line                        | Optional: Extra header, e.g. `Authorization: Bearer <token>`. Never logged. |
+| **WEBHOOK_TIMEOUT_SECONDS**          | `10`                                   | Positive whole number              | Optional: Seconds to wait for the webhook endpoint. One attempt, no retries; a failure never changes the backup outcome. |
 | **PRE_HOOK_DIR**                      | `/hooks/pre.d`                         | Any non-empty string (folder path) | Optional: Directory containing bash script pre-backup hooks to run.  |
 | **POST_HOOK_DIR**                     | `/hooks/post.d`                        | Any non-empty string (folder path) | Optional: Directory containing bash script post-backup hooks to run. |
 | **PRE_HOOKS_MUST_SUCCEED**           | `1`                                    | `0` or `1`                         | Optional: `1` blocks the backup when a pre-backup hook fails, so stale or partial dumps are not backed up as success. Set `0` to back up despite pre-hook failures. |
@@ -254,11 +261,25 @@ The three listing helpers and the `restore-backup` menu show only snapshots whos
 
 * **`pbs-helpers`** - Lists the helper commands with a one-line description of each. ``pbs-helpers restore-backup`` shows that helper's full help.
 * **`send-mail-notification`** - Internal: queues a backup success/failure email via nullmailer. The backup service calls it after each backup; it does nothing when `SMTP_HOST` is not set.
+* **`send-webhook-notification`** - Internal: POSTs a backup success/failure webhook when `WEBHOOK_URL` is set. The backup service calls it after each backup.
+* **`test-notification`** - Sends a `TEST` webhook using the current `WEBHOOK_URL` configuration, to verify the endpoint, template and auth header without running a backup.
 * **`helper-common-functions`**, **`logger_function`** and **`cron-validation-functions`** are internal libraries sourced by the helpers and services, not commands. Running one directly prints a description of what it is for.
 
 Backup directory names under ``/backups`` are converted to archive names by replacing characters outside ``[a-zA-Z0-9_-]`` with underscores. If two directories would produce the same archive name (for example ``a.b`` and ``a_b``), the backup fails with an error before contacting the PBS server, rather than risking one directory silently overwriting the other in the snapshot. Rename one directory to resolve this. Directory names containing spaces are supported.
 
 ## FAQ
+
+### Webhook notifications
+
+Set `WEBHOOK_URL` to POST a notification after each backup, mirroring the email toggles: failures by default, successes only with `WEBHOOK_ON_SUCCESS=1`. Without a template the payload is a JSON object with `status`, `hostname`, `datastore`, `namespace`, `timestamp`, `duration_seconds` and `message` fields. With `WEBHOOK_TEMPLATE` those fields are available as `{status}`, `{hostname}`, `{datastore}`, `{namespace}`, `{timestamp}`, `{duration_seconds}` and `{message}` placeholders, which covers common endpoints:
+
+* **ntfy**: `WEBHOOK_URL=https://ntfy.sh/your-topic` with `WEBHOOK_TEMPLATE={message}` (plain text).
+* **Gotify**: `WEBHOOK_URL=https://gotify.example.com/message` with `WEBHOOK_AUTH_HEADER=X-Gotify-Key: <token>`, `WEBHOOK_CONTENT_TYPE=application/json` and `WEBHOOK_TEMPLATE={"title":"PBS backup {status}","message":"{message}"}`.
+* **Slack**: `WEBHOOK_CONTENT_TYPE=application/json` with `WEBHOOK_TEMPLATE={"text":"{message}"}`.
+* **Discord**: `WEBHOOK_CONTENT_TYPE=application/json` with `WEBHOOK_TEMPLATE={"content":"{message}"}`.
+* **Telegram**: use a bot API `sendMessage` URL with a JSON template containing `chat_id` and `text`.
+
+The URL and auth header are never logged and are passed to curl via its config file, not the command line. One attempt is made with a `WEBHOOK_TIMEOUT_SECONDS` timeout and no retries; a webhook failure is logged as a warning and never changes the backup outcome or blocks the other notifications. Run `test-notification` inside the container to verify the setup without a backup.
 
 ### I'm using the central Healthchecks.io instance and checks are not working
 
