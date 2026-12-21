@@ -22,6 +22,8 @@ run_hook_dir() {
 
     echo "[user-hooks] scanning $hookdir"
 
+    local overall_rc=0
+
     local hook
     while IFS= read -r hook; do
 
@@ -69,9 +71,18 @@ run_hook_dir() {
             echo "[user-hooks][$hook] Error! Exited status $rc"
         fi
 
+        if [ "$rc" -ne 0 ]; then
+            overall_rc="$rc"
+            echo "[user-hooks] stopping: $hook failed, remaining hooks in $hookdir not run"
+            break
+        fi
+
     done < <(
         find "$hookdir" -maxdepth 1 -type f -print | sort
     )
 
-    return 0
+    # The caller decides what a hook failure means: pre-backup hooks
+    # block the backup by default, post-backup hooks never change the
+    # backup outcome.
+    return "$overall_rc"
 }

@@ -74,7 +74,7 @@ For more in depth instructions, see: [Using-the-DockerHub-provided-image](#Using
 * Populate the environment file with the correct ``PBS_ENCRYPTION_PASSWORD`` value from the container logs or from your provided ``pem`` /  ``encryption-key.json`` files.
 * Restart the container and check the logs to confirm a successful backup.
   * You can start a backup with the ``backupnow`` command from inside the container, i.e. ``docker exec -it pbs-client backupnow``
-* If you need to run custom bash scripts before or after the backup completes, you can supply these with the ``$PRE_HOOK_DIR`` and ``POST_HOOK_DIR`` mechanism / directories. See the ``.env.example`` and ensure you mount the required directories within the container in the ``docker-compose.yml``.
+* If you need to run custom bash scripts before or after the backup completes, you can supply these with the ``$PRE_HOOK_DIR`` and ``POST_HOOK_DIR`` mechanism / directories. A failing pre-backup hook blocks the backup by default, since hooks typically prepare the data being backed up; set ``PRE_HOOKS_MUST_SUCCEED=0`` to back up despite pre-hook failures. Only one backup runs at a time: a run started while another is in progress exits with code 75 without sending failure notifications. See the ``.env.example`` and ensure you mount the required directories within the container in the ``docker-compose.yml``.
 * Review the other helper scripts with ``pbs-helpers`` from the container terminal; each one also takes ``--help`` for a full description. See [Helper Scripts](#helper-scripts).
 
 
@@ -214,6 +214,7 @@ The following environment variables can be configured to customize the behavior 
 | **EMAIL_ON_FAILURE**                  | `1`                                    | `0` or `1`                         | Optional: Send email if backup fails.                                |
 | **PRE_HOOK_DIR**                      | `/hooks/pre.d`                         | Any non-empty string (folder path) | Optional: Directory containing bash script pre-backup hooks to run.  |
 | **POST_HOOK_DIR**                     | `/hooks/post.d`                        | Any non-empty string (folder path) | Optional: Directory containing bash script post-backup hooks to run. |
+| **PRE_HOOKS_MUST_SUCCEED**           | `1`                                    | `0` or `1`                         | Optional: `1` blocks the backup when a pre-backup hook fails, so stale or partial dumps are not backed up as success. Set `0` to back up despite pre-hook failures. |
 | **HOOK_TIMEOUT**                      | `300`                                  | Any valid whole number             | Optional: The maximum time in seconds all hooks are allowed to take. |
 | **S3_SOURCES**                        | *(unset)*                              | `name=remote:bucket[/prefix]`, comma-separated | Optional, highly experimental, `*-experimental-s3` image only: S3 sources to mount read-only during backups. See [S3 sources](#s3-sources-highly-experimental). |
 | **RCLONE_CONFIG_FILE**                | *(unset)*                              | Path to a readable file            | Required with S3_SOURCES: rclone config defining the remotes, with read-only credentials. |
