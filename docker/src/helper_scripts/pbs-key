@@ -1,0 +1,405 @@
+#!/usr/bin/with-contenv bash
+# shellcheck shell=bash
+
+# =============================================================================
+# pbs-key: inspect and recover this container's backup encryption keys.
+#
+#   pbs-key show           key files present, modes and fingerprint
+#   pbs-key paperkey       printable offline copy of a key
+#   pbs-key recover-master recover encryption-key.json from a restored
+#                          rsa-encrypted.key using the master private key
+#
+# Private key material is only ever printed by the paperkey
+# subcommand, after an explicit confirmation. Run with --help for
+# full usage.
+# =============================================================================
+
+usage() {
+    cat <<'EOF'
+Usage: pbs-key show
+       pbs-key paperkey [encryption|master] [--yes]
+       pbs-key recover-master [ENCRYPTED_KEYFILE]
+                              [--master-keyfile PATH] [--yes]
+
+Inspect and recover this container's backup encryption keys, which
+live in the client config directory (/root/.config/proxmox-backup/).
+
+Subcommands:
+  show            Report which key files are present, whether
+                  encryption and the master key are enabled, and the
+                  encryption key fingerprint (via the PBS client).
+                  Never prints private key material.
+  paperkey        Print a paper copy (text and QR code) of the
+                  encryption key, or of the master private key with
+                  'paperkey master', for offline storage. This DOES
+                  print private key material, so it asks for
+                  confirmation first; --yes skips the prompt. Store
+                  the printout somewhere safe and offline, and do
+                  not leave it in terminal scrollback or logs.
+  recover-master  Recover encryption-key.json from an
+                  rsa-encrypted.key file restored from a snapshot
+                  (see restore-backup), using the master private
+                  key. ENCRYPTED_KEYFILE defaults to the first of
+                  ./rsa-encrypted.key, /tmp/rsa-encrypted.key and
+                  the config directory copy that exists.
+                  --master-keyfile defaults to master-private.pem in
+                  the config directory. The client prompts for the
+                  master key password and a new password for the
+                  recovered key; afterwards set PBS_ENCRYPTION_PASSWORD
+                  to that new password. If an encryption-key.json
+                  already exists it is only replaced after
+                  confirmation (or --yes), and the old file is kept
+                  as a timestamped backup beside it.
+
+Options:
+  -h, --help         Show this help and exit.
+Any other argument is an error.
+
+Examples:
+  pbs-key show
+  pbs-key paperkey
+  pbs-key paperkey master
+  restore-backup --yes host/myhost/2026-01-01T00:00:00Z \
+      rsa-encrypted.key.blob /tmp/rsa-encrypted.key
+  pbs-key recover-master /tmp/rsa-encrypted.key
+
+Run inside the container, e.g.: docker exec -it pbs-client pbs-key show
+See also: pbs-helpers, restore-backup, and the Master key section of
+the README.
+EOF
+}
+
+# -h/--help anywhere before the subcommand prints help and does
+# nothing else; unknown arguments are usage errors. Asking for help,
+# or mistyping, must never print or replace key material.
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    "")
+        echo "Error: pbs-key needs a subcommand: show, paperkey or recover-master." >&2
+        echo >&2
+        usage >&2
+        exit 2
+        ;;
+esac
+
+subcommand="$1"
+shift
+case "$subcommand" in
+    show|paperkey|recover-master) ;;
+    *)
+        echo "Error: unknown subcommand: $subcommand" >&2
+        echo >&2
+        usage >&2
+        exit 2
+        ;;
+esac
+
+# Shared confirmation prompt (Enter/y/yes only, EOF aborts).
+_helper_common="$(dirname "${BASH_SOURCE[0]}")/helper-common-functions"
+[ -f "$_helper_common" ] || _helper_common="/usr/local/sbin/helper-common-functions"
+# shellcheck source=/dev/null
+source "$_helper_common" || { echo "Error: cannot load helper-common-functions." >&2; exit 1; }
+
+# Internal path overrides, used by the test suite. The defaults are
+# the production paths inside the container.
+config_dir="${PBS_CLIENT_CONFIG_DIR:-/root/.config/proxmox-backup}"
+encryption_keyfile="$config_dir/encryption-key.json"
+master_private_keyfile="$config_dir/master-private.pem"
+master_public_keyfile="$config_dir/master-public.pem"
+
+require_client() {
+    if ! command -v proxmox-backup-client >/dev/null 2>&1; then
+        echo "Error: proxmox-backup-client is not installed in this container." >&2
+        exit 1
+    fi
+}
+
+# Parse [--yes] plus at most one positional argument, in any order.
+# Sets PBS_KEY_YES and PBS_KEY_POSITIONAL.
+parse_yes_and_positional() {
+    PBS_KEY_YES=0
+    PBS_KEY_POSITIONAL=""
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --yes)
+                PBS_KEY_YES=1
+                ;;
+            -*)
+                echo "Error: unknown option: $arg" >&2
+                echo >&2
+                usage >&2
+                exit 2
+                ;;
+            *)
+                if [ -n "$PBS_KEY_POSITIONAL" ]; then
+                    echo "Error: unexpected extra argument: $arg" >&2
+                    echo >&2
+                    usage >&2
+                    exit 2
+                fi
+                PBS_KEY_POSITIONAL="$arg"
+                ;;
+        esac
+    done
+}
+
+cmd_show() {
+    if [ "$#" -ne 0 ]; then
+        case "$1" in
+            -h|--help) usage; exit 0 ;;
+        esac
+        echo "Error: pbs-key show takes no arguments, got: $*" >&2
+        echo >&2
+        usage >&2
+        exit 2
+    fi
+
+    echo "Config directory: $config_dir"
+    if [ "${UNENCRYPTED:-}" = "1" ]; then
+        echo "Encryption: DISABLED (UNENCRYPTED=1); backups are not encrypted"
+        echo "and no encryption key is needed or used."
+    else
+        echo "Encryption: enabled"
+    fi
+    case "${PBS_MASTER_KEY:-on}" in
+        off) echo "Master key: off (PBS_MASTER_KEY=off); new backups do not embed rsa-encrypted.key" ;;
+        on)  echo "Master key: on (default); backups embed rsa-encrypted.key while master-public.pem is present" ;;
+        *)   echo "Master key: PBS_MASTER_KEY='${PBS_MASTER_KEY}' is not a valid value (on or off)" ;;
+    esac
+    echo
+
+    local label path
+    for label_path in \
+        "Encryption key:$encryption_keyfile" \
+        "Master private key:$master_private_keyfile" \
+        "Master public key:$master_public_keyfile"; do
+        label="${label_path%%:*}"
+        path="${label_path#*:}"
+        if [ -f "$path" ]; then
+            echo "$label: present ($path)"
+        else
+            echo "$label: MISSING ($path)"
+        fi
+    done
+
+    if [ -f "$master_public_keyfile" ] && command -v sha256sum >/dev/null 2>&1; then
+        # The public key is not secret; its hash lets users confirm
+        # two containers embed recovery copies for the same master key.
+        echo "Master public key sha256: $(sha256sum "$master_public_keyfile" | cut -d' ' -f1)"
+    fi
+    if [ -f "$master_private_keyfile" ]; then
+        echo
+        echo "Note: master-private.pem is present in the container. It only"
+        echo "provides independent recovery if a copy is stored offline, away"
+        echo "from this machine and the backup server; consider removing it"
+        echo "from the container once you have an offline copy."
+    fi
+
+    if [ "${UNENCRYPTED:-}" = "1" ]; then
+        return 0
+    fi
+    if [ ! -f "$encryption_keyfile" ]; then
+        echo >&2
+        echo "Error: no encryption key at $encryption_keyfile." >&2
+        echo "Encrypted backups cannot be made or restored without it." >&2
+        echo "Recover it with 'pbs-key recover-master' if a snapshot contains" >&2
+        echo "rsa-encrypted.key and you hold the master private key, or restore" >&2
+        echo "your offline copy of encryption-key.json into $config_dir." >&2
+        return 1
+    fi
+
+    require_client
+    echo
+    echo "Encryption key details (proxmox-backup-client key show):"
+    proxmox-backup-client key show "$encryption_keyfile"
+}
+
+cmd_paperkey() {
+    parse_yes_and_positional "$@"
+    local which="${PBS_KEY_POSITIONAL:-encryption}" keyfile label
+    case "$which" in
+        encryption)
+            keyfile="$encryption_keyfile"
+            label="encryption key"
+            ;;
+        master)
+            keyfile="$master_private_keyfile"
+            label="master private key"
+            ;;
+        *)
+            echo "Error: paperkey takes 'encryption' or 'master', got: $which" >&2
+            echo >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+    if [ "${UNENCRYPTED:-}" = "1" ] && [ "$which" = "encryption" ]; then
+        echo "Error: UNENCRYPTED=1, so backups are not encrypted and there is" >&2
+        echo "no encryption key in use to print." >&2
+        exit 1
+    fi
+    if [ ! -f "$keyfile" ]; then
+        echo "Error: no $label at $keyfile." >&2
+        exit 1
+    fi
+    require_client
+    echo "WARNING: this prints the $label in full, as text and a QR code." >&2
+    echo "Anyone who can read it can decrypt your backups. Print it only" >&2
+    echo "where you can store it offline and safely, and clear terminal" >&2
+    echo "scrollback and logs afterwards." >&2
+    if [ "$PBS_KEY_YES" -ne 1 ]; then
+        pbs_helper_confirm "Print the $label paper copy now? [Enter/y/yes] " || exit 1
+    fi
+    proxmox-backup-client key paperkey --output-format text "$keyfile"
+}
+
+cmd_recover_master() {
+    local encrypted_keyfile="" master_keyfile="$master_private_keyfile"
+    PBS_KEY_YES=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            --yes)
+                PBS_KEY_YES=1
+                ;;
+            --master-keyfile)
+                shift
+                if [ "$#" -eq 0 ] || [ -z "$1" ]; then
+                    echo "Error: --master-keyfile needs a path." >&2
+                    echo >&2
+                    usage >&2
+                    exit 2
+                fi
+                master_keyfile="$1"
+                ;;
+            --master-keyfile=*)
+                master_keyfile="${1#--master-keyfile=}"
+                if [ -z "$master_keyfile" ]; then
+                    echo "Error: --master-keyfile needs a path." >&2
+                    echo >&2
+                    usage >&2
+                    exit 2
+                fi
+                ;;
+            -*)
+                echo "Error: unknown option: $1" >&2
+                echo >&2
+                usage >&2
+                exit 2
+                ;;
+            *)
+                if [ -n "$encrypted_keyfile" ]; then
+                    echo "Error: unexpected extra argument: $1" >&2
+                    echo >&2
+                    usage >&2
+                    exit 2
+                fi
+                encrypted_keyfile="$1"
+                ;;
+        esac
+        shift
+    done
+
+    if [ "${UNENCRYPTED:-}" = "1" ]; then
+        echo "Error: UNENCRYPTED=1, so backups are not encrypted and there is" >&2
+        echo "no encryption key to recover. Unset UNENCRYPTED first if you are" >&2
+        echo "switching this container to encrypted backups." >&2
+        exit 1
+    fi
+
+    if [ -z "$encrypted_keyfile" ]; then
+        local candidate
+        for candidate in \
+            "./rsa-encrypted.key" \
+            "/tmp/rsa-encrypted.key" \
+            "$config_dir/rsa-encrypted.key"; do
+            if [ -f "$candidate" ]; then
+                encrypted_keyfile="$candidate"
+                break
+            fi
+        done
+    fi
+    if [ -z "$encrypted_keyfile" ] || [ ! -f "$encrypted_keyfile" ]; then
+        echo "Error: no rsa-encrypted.key file found${encrypted_keyfile:+ at $encrypted_keyfile}." >&2
+        echo "Restore one from a snapshot first, for example:" >&2
+        echo "  restore-backup --yes host/<hostname>/<timestamp> \\" >&2
+        echo "      rsa-encrypted.key.blob /tmp/rsa-encrypted.key" >&2
+        echo "then run: pbs-key recover-master /tmp/rsa-encrypted.key" >&2
+        exit 1
+    fi
+    if [ ! -f "$master_keyfile" ]; then
+        echo "Error: no master private key at $master_keyfile." >&2
+        echo "Copy master-private.pem from your offline storage into the" >&2
+        echo "container, or point --master-keyfile at it. Without it the" >&2
+        echo "rsa-encrypted.key copy cannot be decrypted." >&2
+        exit 1
+    fi
+    require_client
+
+    echo "Recovering the encryption key from:"
+    echo "  encrypted key copy: $encrypted_keyfile"
+    echo "  master private key: $master_keyfile"
+    echo "  target:             $encryption_keyfile"
+    local backup_keyfile=""
+    if [ -f "$encryption_keyfile" ]; then
+        backup_keyfile="${encryption_keyfile}.bak-$(date +"%Y%m%d%H%M%S")"
+        echo
+        echo "WARNING: an encryption key already exists at $encryption_keyfile."
+        echo "It will be kept as $backup_keyfile and replaced by the"
+        echo "recovered key. Backups made with the existing key will need"
+        echo "that backup copy (and its password) to restore."
+        if [ "$PBS_KEY_YES" -ne 1 ]; then
+            pbs_helper_confirm "Replace the existing encryption key? [Enter/y/yes] " || exit 1
+        fi
+    fi
+
+    mkdir -p "$config_dir"
+    # Recover to a temporary file first: a wrong master password or a
+    # mismatched rsa-encrypted.key must never clobber the live key.
+    local tmp_keyfile
+    tmp_keyfile="$(mktemp "$config_dir/.encryption-key.json.recovered.XXXXXX")" || {
+        echo "Error: cannot create a temporary file in $config_dir." >&2
+        exit 1
+    }
+    rm -f "$tmp_keyfile"
+    echo
+    echo "The PBS client will now prompt for the master key password and"
+    echo "a new password for the recovered encryption key."
+    if ! proxmox-backup-client key import-with-master-key "$tmp_keyfile" \
+            --master-keyfile "$master_keyfile" \
+            --encrypted-keyfile "$encrypted_keyfile"; then
+        rm -f "$tmp_keyfile"
+        echo "Error: recovery failed; the existing encryption key (if any)" >&2
+        echo "has not been touched." >&2
+        exit 1
+    fi
+    chmod 600 "$tmp_keyfile"
+    if [ -n "$backup_keyfile" ]; then
+        cp -p "$encryption_keyfile" "$backup_keyfile"
+        chmod 600 "$backup_keyfile"
+        echo "Existing key backed up to $backup_keyfile"
+    fi
+    mv "$tmp_keyfile" "$encryption_keyfile"
+    echo
+    echo "Encryption key recovered to $encryption_keyfile"
+    echo "Set PBS_ENCRYPTION_PASSWORD to the new password you just chose,"
+    echo "then restart the container (or update your compose/.env file) so"
+    echo "backups and restores use it. Verify with: pbs-key show"
+}
+
+case "$subcommand" in
+    show) cmd_show "$@" ;;
+    paperkey) cmd_paperkey "$@" ;;
+    recover-master) cmd_recover_master "$@" ;;
+esac
