@@ -8,7 +8,14 @@
 #
 # - Container health: is the cron scheduler running? If not, the
 #   container is broken and restarting it is the right response, so
-#   this exits 1 and Docker marks the container unhealthy.
+#   this exits 1 and Docker marks the container unhealthy. The one
+#   exception is work in progress: cron only starts after the
+#   start-up backup oneshot completes, and that first backup can run
+#   far longer than the HEALTHCHECK start period, so while the
+#   start-up backup or a proxmox-backup-client process is running
+#   the probe passes. "Cron not started yet" is not "cron broken",
+#   and an orchestrator enforcing the health deadline would
+#   otherwise kill the container mid-backup, every time, forever.
 # - Last backup status: when the last successful backup finished, or
 #   that none has yet. A failed or stale backup is reported in the
 #   output (visible in `docker inspect`) but does NOT make the
@@ -31,10 +38,15 @@ the last successful backup time, for example:
     cron: running
     last successful backup: 2026-01-01 14:35:01 (3h ago)
 
-Exit status is 1 only if the cron scheduler is not running, meaning
-the container itself is broken. A failed, stale or missing backup is
-reported in the output but still exits 0, so an orchestrator will not
-restart the container over a backup problem a restart cannot fix.
+Exit status is 1 only if the cron scheduler is not running and no
+backup work is in progress, meaning the container itself is broken.
+While the start-up backup (which runs before cron starts, and can
+take far longer than the HEALTHCHECK start period) or a
+proxmox-backup-client process is running, the probe passes: killing
+the container then would abort the very backup it exists to take.
+A failed, stale or missing backup is reported in the output but
+still exits 0, so an orchestrator will not restart the container
+over a backup problem a restart cannot fix.
 
 Environment:
   HEALTHCHECK_STALE_BACKUP_FAILS   Set to 1 to also exit 1 when the
@@ -80,19 +92,57 @@ esac
 # Container health: the cron scheduler is the one long-running process
 # whose absence means scheduled backups silently stop. Scan /proc
 # directly; procps is not guaranteed to be installed.
+#
+# Two kinds of work in progress also count as healthy, because cron
+# is downstream of both and an orchestrator killing the container
+# over the probe would abort the backup:
+# - the start-up backup oneshot (bash running the backup service's
+#   run script; cron and backupnow invoke run_include directly, so
+#   they do not match), which covers the pre-hook and mount phases
+#   before the client starts;
+# - a proxmox-backup-client process (comm truncates the name to
+#   "proxmox-backup-"), the actual backup or restore transfer.
 cron_running=0
-for comm in "${proc_dir}"/[0-9]*/comm; do
-    [ -r "$comm" ] || continue
-    if [ "$(cat "$comm" 2>/dev/null)" = "cron" ]; then
-        cron_running=1
-        break
-    fi
+startup_backup_running=0
+client_running=0
+for proc in "${proc_dir}"/[0-9]*; do
+    [ -r "${proc}/comm" ] || continue
+    comm="$(cat "${proc}/comm" 2>/dev/null)"
+    case "$comm" in
+        cron)
+            cron_running=1
+            ;;
+        proxmox-backup-)
+            client_running=1
+            ;;
+        bash)
+            if [ "$startup_backup_running" -eq 0 ] && [ -r "${proc}/cmdline" ]; then
+                cmdline="$(tr '\0' ' ' < "${proc}/cmdline" 2>/dev/null)"
+                case "${cmdline% }" in
+                    *s6-rc.d/backup/run)
+                        startup_backup_running=1
+                        ;;
+                esac
+            fi
+            ;;
+    esac
 done
+backup_in_progress=0
+if [ "$startup_backup_running" -eq 1 ] || [ "$client_running" -eq 1 ]; then
+    backup_in_progress=1
+fi
 
 if [ "$cron_running" -eq 1 ]; then
     echo "cron: running"
+elif [ "$startup_backup_running" -eq 1 ]; then
+    echo "cron: not yet started (start-up backup in progress)"
+elif [ "$client_running" -eq 1 ]; then
+    echo "cron: NOT RUNNING, but a proxmox-backup-client process is running"
 else
     echo "cron: NOT RUNNING (scheduled backups will not happen)"
+fi
+if [ "$backup_in_progress" -eq 1 ]; then
+    echo "backup: in progress"
 fi
 
 # Last backup status. The marker holds local time as written by the
@@ -117,7 +167,9 @@ else
 fi
 
 if [ "$stale" -eq 1 ]; then
-    if [ "${HEALTHCHECK_STALE_BACKUP_FAILS:-0}" = "1" ]; then
+    if [ "$backup_in_progress" -eq 1 ]; then
+        echo "backup status: stale (older than ${max_age_hours}h or missing); not failing the healthcheck while a backup is in progress"
+    elif [ "${HEALTHCHECK_STALE_BACKUP_FAILS:-0}" = "1" ]; then
         echo "backup status: stale (older than ${max_age_hours}h or missing), failing as HEALTHCHECK_STALE_BACKUP_FAILS=1"
     else
         echo "backup status: stale (older than ${max_age_hours}h or missing); not failing the healthcheck, a restart would not fix the backup"
@@ -127,7 +179,12 @@ else
 fi
 
 # Only a broken container fails the probe, unless the operator opted
-# in to stale backups failing it too.
+# in to stale backups failing it too. Work in progress never fails
+# it: restarting then would abort the backup, and cron is expected
+# to be absent until the start-up backup completes.
+if [ "$backup_in_progress" -eq 1 ]; then
+    exit 0
+fi
 if [ "$cron_running" -ne 1 ]; then
     exit 1
 fi

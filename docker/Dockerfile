@@ -58,10 +58,14 @@ COPY ./src/helper_scripts/* /usr/local/sbin/
 RUN chmod +x /usr/local/sbin/*
 
 # The probe fails only when the container itself is broken
-# (cron not running). A failed or stale backup is reported
-# in the healthcheck output but does not mark the container
-# unhealthy, so orchestrators do not restart it over a
-# backup problem a restart cannot fix.
+# (cron not running and no backup in progress). Cron starts
+# after the start-up backup, which can run far longer than
+# the start period, so the probe passes while that backup
+# or a proxmox-backup-client process is running. A failed
+# or stale backup is reported in the healthcheck output but
+# does not mark the container unhealthy, so orchestrators
+# do not restart it over a backup problem a restart cannot
+# fix.
 HEALTHCHECK --interval=1m --timeout=10s --start-period=2m --retries=3 \
     CMD ["/usr/local/sbin/healthcheck"]
 
