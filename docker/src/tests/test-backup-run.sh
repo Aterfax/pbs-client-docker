@@ -462,10 +462,13 @@ export STUB_EXIT="0"
 rc="$(run_backup)"
 assert_eq "0" "$rc" "backup succeeds"
 assert_file_contains "$OUT" "the extra option wins" "override warned"
-# Extra opts are appended after the variable, so the client sees the
-# extra value last.
+# The client rejects duplicate single-value parameters, so the
+# variable's option must be suppressed entirely, not merely appended
+# before the extra option.
+id_count="$(grep -c -x 'ARG:--backup-id' "$CLIENT_LOG")"
+assert_eq "1" "$id_count" "exactly one --backup-id reaches the client"
 last_id="$(grep -A1 -x 'ARG:--backup-id' "$CLIENT_LOG" | tail -1)"
-assert_eq "ARG:otherhost" "$last_id" "extra --backup-id comes last"
+assert_eq "ARG:otherhost" "$last_id" "extra --backup-id is the one used"
 
 echo "=== dry run uploads nothing and does not signal success ==="
 setup_case dry-run

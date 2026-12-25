@@ -171,50 +171,52 @@ if [ "$CRON_BACKUP_ONLY" = "0" ] || [ -e "${attemptfile}" ]; then
         BACKUPCMD+=(--ns "$PBS_DATASTORE_NS")
     fi
 
-    # First-class backup variables, validated in setup_check. They are
-    # added before PBS_BACKUP_CMD_APPEND_EXTRA_OPTS, which is retained
-    # as the escape hatch for anything without a variable: extra
-    # options are appended last, so for single-value client options an
-    # explicit extra option wins over the variable. Warn when both set
-    # the same option so the override is never silent.
-    warn_extra_opt_override() { # $1 = option name, $2 = variable name
+    # First-class backup variables, validated in setup_check.
+    # PBS_BACKUP_CMD_APPEND_EXTRA_OPTS is retained as the escape hatch
+    # for anything without a variable, appended after them. The client
+    # rejects duplicate single-value parameters, so when the extra
+    # options set the same option as a variable, the variable's option
+    # is suppressed and the extra option wins, with a warning so the
+    # override is never silent.
+    extra_opt_present() { # $1 = option name
         case " ${PBS_BACKUP_CMD_APPEND_EXTRA_OPTS:-} " in
-            *" $1 "*|*" $1="*)
-                echo "Warning: $1 is set via PBS_BACKUP_CMD_APPEND_EXTRA_OPTS and $2; the extra option wins."
-                ;;
+            *" $1 "*|*" $1="*) return 0 ;;
+            *) return 1 ;;
         esac
     }
-    if [ -n "${PBS_BACKUP_ID:-}" ]; then
-        BACKUPCMD+=(--backup-id "$PBS_BACKUP_ID")
-        warn_extra_opt_override --backup-id PBS_BACKUP_ID
-    fi
-    if [ -n "${PBS_BACKUP_TYPE:-}" ]; then
-        BACKUPCMD+=(--backup-type "$PBS_BACKUP_TYPE")
-        warn_extra_opt_override --backup-type PBS_BACKUP_TYPE
-    fi
-    if [ -n "${PBS_CHANGE_DETECTION_MODE:-}" ]; then
-        BACKUPCMD+=(--change-detection-mode "$PBS_CHANGE_DETECTION_MODE")
-        warn_extra_opt_override --change-detection-mode PBS_CHANGE_DETECTION_MODE
-    fi
+    add_var_opt() { # $1 = option, $2 = value, $3 = variable name
+        [ -n "$2" ] || return 0
+        if extra_opt_present "$1"; then
+            echo "Warning: $1 is set via PBS_BACKUP_CMD_APPEND_EXTRA_OPTS and $3; the extra option wins."
+        else
+            BACKUPCMD+=("$1" "$2")
+        fi
+    }
+    add_var_opt --backup-id "${PBS_BACKUP_ID:-}" PBS_BACKUP_ID
+    add_var_opt --backup-type "${PBS_BACKUP_TYPE:-}" PBS_BACKUP_TYPE
+    add_var_opt --change-detection-mode "${PBS_CHANGE_DETECTION_MODE:-}" PBS_CHANGE_DETECTION_MODE
     if [ -n "${PBS_BACKUP_EXCLUDE_PATTERNS:-}" ]; then
         while IFS= read -r exclude_pattern; do
             [ -n "$exclude_pattern" ] && BACKUPCMD+=(--exclude "$exclude_pattern")
         done <<< "$PBS_BACKUP_EXCLUDE_PATTERNS"
     fi
-    if [ -n "${PBS_BACKUP_RATE:-}" ]; then
-        BACKUPCMD+=(--rate "$PBS_BACKUP_RATE")
-        warn_extra_opt_override --rate PBS_BACKUP_RATE
-    fi
-    if [ -n "${PBS_BACKUP_BURST:-}" ]; then
-        BACKUPCMD+=(--burst "$PBS_BACKUP_BURST")
-        warn_extra_opt_override --burst PBS_BACKUP_BURST
-    fi
-    if [ -n "${PBS_CRYPT_MODE:-}" ]; then
-        BACKUPCMD+=(--crypt-mode "$PBS_CRYPT_MODE")
-        warn_extra_opt_override --crypt-mode PBS_CRYPT_MODE
-    fi
+    add_var_opt --rate "${PBS_BACKUP_RATE:-}" PBS_BACKUP_RATE
+    add_var_opt --burst "${PBS_BACKUP_BURST:-}" PBS_BACKUP_BURST
+    add_var_opt --crypt-mode "${PBS_CRYPT_MODE:-}" PBS_CRYPT_MODE
     DRY_RUN=0
-    if [ "${PBS_BACKUP_DRY_RUN:-}" = "1" ]; then
+    if extra_opt_present --dry-run; then
+        # The extra option wins; honour its value for signalling
+        # suppression so a dry run via extra opts behaves the same.
+        case " ${PBS_BACKUP_CMD_APPEND_EXTRA_OPTS} " in
+            *" --dry-run true "*|*" --dry-run=true "*)
+                DRY_RUN=1
+                echo "Dry run via PBS_BACKUP_CMD_APPEND_EXTRA_OPTS: nothing will be uploaded."
+                ;;
+        esac
+        if [ "${PBS_BACKUP_DRY_RUN:-}" = "1" ]; then
+            echo "Warning: --dry-run is set via PBS_BACKUP_CMD_APPEND_EXTRA_OPTS and PBS_BACKUP_DRY_RUN; the extra option wins."
+        fi
+    elif [ "${PBS_BACKUP_DRY_RUN:-}" = "1" ]; then
         DRY_RUN=1
         BACKUPCMD+=(--dry-run true)
         echo "PBS_BACKUP_DRY_RUN=1: dry run, nothing will be uploaded."
