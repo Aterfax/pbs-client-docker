@@ -45,13 +45,13 @@ jobs:
             .github/scripts/*.sh
 
       - name: Hadolint (Dockerfile)
-        uses: hadolint/hadolint-action@v3
+        uses: hadolint/hadolint-action@v3.5.0
         with:
           dockerfile: docker/Dockerfile
           config: .hadolint.yaml
 
       - name: Hadolint (Dockerfile.arm64)
-        uses: hadolint/hadolint-action@v3
+        uses: hadolint/hadolint-action@v3.5.0
         with:
           dockerfile: docker/Dockerfile.arm64
           config: .hadolint.yaml
