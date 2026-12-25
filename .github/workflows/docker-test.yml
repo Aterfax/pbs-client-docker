@@ -40,7 +40,6 @@ jobs:
             docker/src/s6-services/*/*include \
             docker/src/tests/*.sh \
             docker/src/tests/hooks-validation-functions \
-            update_submodule.sh \
             docker-compose/hooks/*/*.sh \
             .github/scripts/*.sh
 
