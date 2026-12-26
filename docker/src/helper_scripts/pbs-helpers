@@ -37,6 +37,7 @@ helpers=(
     list-all-backup-files
     list-backup-files
     restore-backup
+    pbs-key
     pbs-helpers
     send-mail-notification
     send-webhook-notification
@@ -102,6 +103,11 @@ Inspecting backups on the Proxmox Backup Server:
   list-all-backups       List backup snapshots, oldest first, with sizes.
   list-all-backup-files  List the archive files in every backup snapshot.
   list-backup-files      List the archive files in one backup snapshot.
+
+Encryption keys:
+  pbs-key                Show key status and fingerprint, print a paper
+                         copy, or recover the encryption key with the
+                         master key (pbs-key show|paperkey|recover-master).
 
 Status and information:
   lastbackup             Show when the last successful backup finished.
