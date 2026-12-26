@@ -42,7 +42,7 @@ is this container's hostname, because that is the ID the scheduled
 backup creates. Use --all or --backup-id after recreating the
 container under a new hostname, or to restore another host's backup.
 The namespace is PBS_DATASTORE_NS unless --ns is given. If
-PBS_BACKUP_CMD_APPEND_EXTRA_OPTS sets --backup-id or --ns for the
+PBS_BACKUP_ID is set, or PBS_BACKUP_CMD_APPEND_EXTRA_OPTS sets --backup-id or --ns for the
 scheduled backup, pass the same values here.
 
 TARGET depends on the archive type:
@@ -77,9 +77,9 @@ other answer abort before anything is restored.
 
 Options:
   --all              Show snapshots for every backup ID in the namespace,
-                     not just this container's hostname.
-  --backup-id ID     Show snapshots for backup ID ID instead of this
-                     container's hostname.
+                     not just the default backup ID.
+  --backup-id ID     Show snapshots for backup ID ID instead of the
+                     default (PBS_BACKUP_ID or this container's hostname).
   --ns NS            Look in namespace NS instead of PBS_DATASTORE_NS.
                      Use --ns '' for the root namespace.
   --yes              Skip the final confirmation. Menus for any of

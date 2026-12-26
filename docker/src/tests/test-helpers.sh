@@ -158,7 +158,7 @@ setup_case() {
     export PBS_DATASTORE_NS="test"
     export PBS_DATASTORE="test-datastore"
     export PBS_RESTORE_CMD_APPEND_EXTRA_OPTS=""
-    unset PBS_NAMESPACE PBS_CLIENT_HELPER_COMMON PBS_CLIENT_RUN_INCLUDE
+    unset PBS_NAMESPACE PBS_CLIENT_HELPER_COMMON PBS_CLIENT_RUN_INCLUDE PBS_BACKUP_ID
     unset SMTP_HOST SMTP_FROM SMTP_TO
 }
 
@@ -781,6 +781,14 @@ RC=$?
 assert_eq "1" "$RC" "unprintable restore summary aborts"
 assert_not_contains "$CLIENT_LOG" "ARG:restore" \
     "unprintable summary does not reach the client"
+
+echo "=== helpers default to PBS_BACKUP_ID ==="
+setup_case backup-id-default
+export PBS_BACKUP_ID="old-host"
+run_helper list-all-backups
+assert_eq "0" "$RC" "list-all-backups exits 0"
+assert_contains "$OUT" "host/old-host/" "snapshots for PBS_BACKUP_ID shown by default"
+assert_not_contains "$OUT" "host/pbs-client/" "hostname snapshots not shown when PBS_BACKUP_ID set"
 
 echo
 if [ "$failures" -eq 0 ]; then

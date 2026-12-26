@@ -38,6 +38,12 @@ jobs:
           persist-credentials: false
 
       # Enable QEMU for cross-build
+      - name: Test backup run failure signalling.
+        run: bash docker/src/tests/test-backup-run.sh
+
+      - name: Test setup check secret sources and backup variables.
+        run: bash docker/src/tests/test-setup-check.sh
+
       - name: Test helper scripts.
         run: bash docker/src/tests/test-helpers.sh
       - name: Healthcheck tests

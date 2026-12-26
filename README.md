@@ -173,6 +173,14 @@ This feature is highly experimental. It has been tested end to end against a rea
 
 To be filled in.
 
+### Backup options, excludes and compression
+
+Common `proxmox-backup-client backup` options have first-class variables (see the table below): `PBS_BACKUP_ID`, `PBS_BACKUP_TYPE`, `PBS_CHANGE_DETECTION_MODE`, `PBS_BACKUP_EXCLUDE_PATTERNS`, `PBS_BACKUP_RATE`, `PBS_BACKUP_BURST`, `PBS_CRYPT_MODE`, `PBS_BACKUP_DRY_RUN` and `PBS_SNAPSHOT_COMMENT`. Invalid values fail at container start rather than mid-backup. `PBS_BACKUP_CMD_APPEND_EXTRA_OPTS` is retained for everything else and is appended after the variables, so an extra option wins over the corresponding variable, with a warning in the log.
+
+To exclude files, either set `PBS_BACKUP_EXCLUDE_PATTERNS` (one pattern per line) or put a `.pxarexclude` file in a backed-up directory: the client reads it natively, one pattern per line, relative to that directory, and it travels with the data rather than the container configuration.
+
+Compression is not configurable: the client always compresses with zstd and offers no option to change or disable it, so there is deliberately no variable for it.
+
 ### Table of available container environment variables
 
 The following environment variables can be configured to customize the behavior of the Docker container:
@@ -195,7 +203,16 @@ The following environment variables can be configured to customize the behavior 
 | **PBS_PASSWORD_FILE**                 | *(unset)*                              | Path to a readable file            | Optional: Read the PBS password from a file, e.g. a Docker secret. Plain variable wins if both are set. |
 | **PBS_FINGERPRINT**                   | *(empty)*                              | SHA1 fingerprint                   | Optional: Required if using a self-signed SSL certificate.           |
 | **PBS_DATASTORE_NS**                  | `test`                                 | Any string                         | Optional: Namespace within datastore.                                |
-| **PBS_BACKUP_CMD_APPEND_EXTRA_OPTS**  | *(empty)*                              | Any valid PBS CLI option           | Optional: Extra options appended to `proxmox-backup-client backup`. Word-split on spaces; quoting is not honoured, so option values containing spaces cannot be passed this way. |
+| **PBS_BACKUP_ID** | *(empty, hostname)* | Letters, digits, `.`, `_`, `-` | Optional: Backup ID for snapshots, instead of the container hostname. The listing/restore helpers default to it too. |
+| **PBS_BACKUP_TYPE** | *(empty, `host`)* | `host`, `vm` or `ct` | Optional: Backup type. Leave as `host` unless you know you need otherwise. |
+| **PBS_CHANGE_DETECTION_MODE** | *(empty, `legacy`)* | `legacy`, `data` or `metadata` | Optional: How file changes are detected. `metadata` only re-reads files whose size/mtime changed, much faster for large mostly-unchanged volumes; it switches archives to split mpxar/ppxar format. Overrides `S3_CHANGE_DETECTION_MODE`. |
+| **PBS_BACKUP_EXCLUDE_PATTERNS** | *(empty)* | One pattern per line | Optional: Paths/patterns to exclude, one per line, each passed as `--exclude`. See also `.pxarexclude` files below. |
+| **PBS_BACKUP_RATE** | *(empty)* | Bytes/s with optional unit, e.g. `10MiB` | Optional: Upload rate limit for small uplinks. |
+| **PBS_BACKUP_BURST** | *(empty)* | Bytes with optional unit, e.g. `20MiB` | Optional: Token-bucket burst size; only applies with `PBS_BACKUP_RATE`. |
+| **PBS_CRYPT_MODE** | *(empty, `encrypt`)* | `encrypt`, `sign-only` or `none` | Optional: `sign-only` signs without encrypting (server can read the data, tampering is detectable). Conflicts with `UNENCRYPTED=1` unless `none`. |
+| **PBS_BACKUP_DRY_RUN** | `0` | `0` or `1` | Optional: `1` runs the backup with `--dry-run`: nothing is uploaded, no snapshot is created, and the last-success marker, emails, webhooks and healthcheck pings are not touched. For validating configuration. |
+| **PBS_SNAPSHOT_COMMENT** | *(empty)* | Template string | Optional: Snapshot notes set after each successful backup. Placeholders: `{hostname}`, `{backup-id}`, `{backup-type}`, `{date}`, `{snapshot}`. |
+| **PBS_BACKUP_CMD_APPEND_EXTRA_OPTS**  | *(empty)*                              | Any valid PBS CLI option           | Optional: Extra options appended to `proxmox-backup-client backup`, after the first-class variables above, so an extra option wins over the corresponding variable (with a warning). Retained as the escape hatch for options without a variable. Word-split on spaces; quoting is not honoured, so option values containing spaces cannot be passed this way. |
 | **PBS_RESTORE_CMD_APPEND_EXTRA_OPTS** | *(empty)*                              | Any valid PBS CLI option           | Optional: Extra options appended to `proxmox-backup-client restore` by `restore-backup`. Word-split on spaces; quoting is not honoured, so option values containing spaces cannot be passed this way. |
 | **HEALTHCHECKSUUID**                  | `00000000-0000-0000-0000-000000000000` | Valid UUID                         | Optional: Healthchecks.io UUID for monitoring.                       |
 | **HEALTHCHECKSHOSTNAME**              | `https://healthchecks.mydomain.com`    | Valid URL                          | Optional: Healthchecks.io host.                                      |
@@ -255,7 +272,7 @@ Utility scripts are available within the container shell to assist with backup m
 * **`list-all-backup-files`** - Lists the archive files in every backup snapshot, grouped by snapshot.
 * **`list-backup-files`** - Lists the archive files in one backup snapshot, chosen from a menu or given as an argument, e.g. ``list-backup-files host/pbs-client/2026-01-01T00:00:00Z``.
 
-The three listing helpers and the `restore-backup` menu show only snapshots whose backup ID is this container's hostname by default, because that is the ID the scheduled backup creates. After recreating the container under a new hostname, or to restore another host's backup, use `--all` to show every backup ID in the namespace or `--backup-id ID` for a specific one. The namespace is `PBS_DATASTORE_NS` unless `--ns NS` is given (`--ns ''` for the root namespace); snapshots in other namespaces are not shown. If `PBS_BACKUP_CMD_APPEND_EXTRA_OPTS` sets `--backup-id` or `--ns` for the scheduled backup, pass the same values to the helpers. If PBS cannot be reached or rejects the request, these helpers exit non-zero with the client's error, rather than looking like an empty datastore.
+The three listing helpers and the `restore-backup` menu show only snapshots whose backup ID is `PBS_BACKUP_ID` (or this container's hostname when that is unset) by default, because that is the ID the scheduled backup creates. After recreating the container under a new hostname, or to restore another host's backup, use `--all` to show every backup ID in the namespace or `--backup-id ID` for a specific one. The namespace is `PBS_DATASTORE_NS` unless `--ns NS` is given (`--ns ''` for the root namespace); snapshots in other namespaces are not shown. If `PBS_BACKUP_CMD_APPEND_EXTRA_OPTS` sets `--backup-id` or `--ns` for the scheduled backup, pass the same values to the helpers with `--backup-id`/`--ns`. If PBS cannot be reached or rejects the request, these helpers exit non-zero with the client's error, rather than looking like an empty datastore.
 
 **Information and internal helpers:**
 

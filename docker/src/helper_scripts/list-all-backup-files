@@ -27,18 +27,18 @@ The .pxar.didx files are the backed-up directory archives. The
 catalog, index and key files are snapshot metadata and are not
 normally restored directly; restore-backup can restore any of them.
 
-By default only snapshots whose backup ID is this container's
-hostname are shown, because that is the ID the scheduled backup
-creates. The namespace is PBS_DATASTORE_NS unless --ns is given;
+By default only snapshots whose backup ID is PBS_BACKUP_ID (or
+this container's hostname when that is unset) are shown, because
+that is the ID the scheduled backup creates. The namespace is PBS_DATASTORE_NS unless --ns is given;
 snapshots in other namespaces are not shown. If
 PBS_BACKUP_CMD_APPEND_EXTRA_OPTS sets --backup-id or --ns for the
 scheduled backup, pass the same values here with --backup-id/--ns.
 
 Options:
   --all              Show snapshots for every backup ID in the namespace,
-                     not just this container's hostname.
-  --backup-id ID     Show snapshots for backup ID ID instead of this
-                     container's hostname. Use this after recreating the
+                     not just the default backup ID.
+  --backup-id ID     Show snapshots for backup ID ID instead of the
+                     default (PBS_BACKUP_ID or this container's hostname). Use this after recreating the
                      container under a new hostname, or to restore a
                      backup made by another host.
   --ns NS            Look in namespace NS instead of PBS_DATASTORE_NS.

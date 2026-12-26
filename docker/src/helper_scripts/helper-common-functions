@@ -336,9 +336,11 @@ pbs_helper_fetch_snapshots() {
     else
         local backup_id="${PBS_HELPER_BACKUP_ID:-}"
         if [ -z "$backup_id" ]; then
-            # The backup service creates snapshots under this
-            # container's hostname, so that is the default view.
-            backup_id="$(hostname)" || backup_id=""
+            # The backup service creates snapshots under PBS_BACKUP_ID
+            # when set, otherwise this container's hostname, so that
+            # is the default view.
+            backup_id="${PBS_BACKUP_ID:-}"
+            [ -n "$backup_id" ] || backup_id="$(hostname)" || backup_id=""
             if [ -z "$backup_id" ]; then
                 echo "Error: could not determine this container's hostname;" \
                     "use --backup-id or --all." >&2
@@ -361,7 +363,7 @@ pbs_helper_snapshot_count() {
 pbs_helper_no_snapshots_message() {
     echo "No backups found for $PBS_HELPER_FILTER_DESC in $(pbs_helper_namespace_desc)." >&2
     if [ "${PBS_HELPER_ALL:-0}" -ne 1 ] && [ -z "${PBS_HELPER_BACKUP_ID:-}" ]; then
-        echo "Snapshots are filtered to this container's hostname by default;" \
+        echo "Snapshots are filtered to PBS_BACKUP_ID (or this container's hostname) by default;" \
             "use --all or --backup-id ID to see snapshots made under another name." >&2
     fi
 }
