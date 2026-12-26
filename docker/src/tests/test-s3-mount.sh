@@ -145,7 +145,7 @@ teardown_env
 # 3. Happy path: two sources mount, manifests written, clean unmount.
 setup_env
 S3_SOURCES="photos=remote1:bucket/photos,docs=remote1:docs"
-S3_MOUNT_EXTRA_OPTS="--buffer-size 64M"
+export S3_MOUNT_EXTRA_OPTS="--buffer-size 64M"
 s3_mount_all >"${TEST_TMP}/out.log" 2>&1; rc=$?
 assert_eq "happy: mount_all succeeds" 0 "${rc}"
 assert_eq "happy: two mountpoints" 2 "${#S3_MOUNT_POINTS[@]}"
@@ -182,7 +182,7 @@ teardown_env
 
 setup_env
 S3_SOURCES="photos=remote1:bucket"
-S3_MANIFEST_MODE="off"
+export S3_MANIFEST_MODE="off"
 s3_mount_all >/dev/null 2>&1; rc=$?
 assert_eq "manifest off: mount succeeds" 0 "${rc}"
 assert_eq "manifest off: no manifest dirs" 0 "${#S3_MANIFEST_DIRS[@]}"
@@ -242,14 +242,14 @@ assert_eq "change detection: metadata default" \
 S3_CHANGE_DETECTION_MODE="data"
 assert_eq "change detection: data" \
     "--change-detection-mode=data" "$(s3_change_detection_opt)"
-S3_CHANGE_DETECTION_MODE="legacy"
+export S3_CHANGE_DETECTION_MODE="legacy"
 assert_eq "change detection: legacy is empty" "" "$(s3_change_detection_opt)"
 teardown_env
 
 # 10. Server modtime can be turned off.
 setup_env
 S3_SOURCES="photos=remote1:bucket"
-S3_USE_SERVER_MODTIME="0"
+export S3_USE_SERVER_MODTIME="0"
 s3_mount_all >/dev/null 2>&1; rc=$?
 assert_eq "server modtime off: mount succeeds" 0 "${rc}"
 assert_not_contains "server modtime off: flag absent" "${STUB_LOG}" "--use-server-modtime"
@@ -277,12 +277,12 @@ cat > "${TEST_TMP}/conflict.json" <<'JSON'
 [{"Path":"a","Size":1,"IsDir":false},{"Path":"a/b","Size":2,"IsDir":false},{"Path":"c//d","Size":3,"IsDir":false}]
 JSON
 export STUB_LSJSON_FILE="${TEST_TMP}/conflict.json"
-S3_SOURCES="photos=remote1:bucket"
+export S3_SOURCES="photos=remote1:bucket"
 s3_mount_all >"${TEST_TMP}/out.log" 2>&1; rc=$?
 assert_eq "key conflict: mount_all fails" 1 "${rc}"
 assert_not_contains "key conflict: mount never attempted" "${STUB_LOG}" "rclone mount"
 assert_contains "key conflict: conflicting key named" "${TEST_TMP}/out.log" "a"
-S3_ALLOW_KEY_CONFLICTS="1"
+export S3_ALLOW_KEY_CONFLICTS="1"
 s3_mount_all >"${TEST_TMP}/out2.log" 2>&1; rc=$?
 assert_eq "key conflict override: mount succeeds" 0 "${rc}"
 assert_contains "key conflict override: warning logged" "${TEST_TMP}/out2.log" "S3_ALLOW_KEY_CONFLICTS=1"

@@ -12,6 +12,49 @@ permissions:
   contents: read
 
 jobs:
+  # Lint gate: shellcheck, hadolint and LF line endings. This job is
+  # part of the workflow docker-publish.yml calls before publishing,
+  # so unlinted code cannot be published. Line endings are checked,
+  # not mutated: the old dos2unix step silently masked CRLF
+  # regressions in scripts that then broke inside the image.
+  lint:
+    name: Lint (shellcheck, hadolint, line endings)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check LF line endings
+        run: bash .github/scripts/check-line-endings.sh
+
+      - name: ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck
+          shellcheck --severity=warning --shell=bash \
+            docker/src/helper_scripts/* \
+            docker/src/s6-services/*/run \
+            docker/src/s6-services/*/*include \
+            docker/src/tests/*.sh \
+            docker/src/tests/hooks-validation-functions \
+            docker-compose/hooks/*/*.sh \
+            .github/scripts/*.sh
+
+      - name: Hadolint (Dockerfile)
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: docker/Dockerfile
+          config: .hadolint.yaml
+
+      - name: Hadolint (Dockerfile.arm64)
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: docker/Dockerfile.arm64
+          config: .hadolint.yaml
+
   # define job to build and smoke test docker image
   build-docker-image:
     name: Build and smoke test Docker image
@@ -50,9 +93,6 @@ jobs:
 
       - name: Test S3 FUSE mount include.
         run: bash docker/src/tests/test-s3-mount.sh
-
-      - name: Force permissions fix.
-        run: sudo apt-get update && sudo apt-get install dos2unix -y && cd docker && bash dos2unix.sh
 
       # setup Docker build action
       - name: Set up Docker Buildx

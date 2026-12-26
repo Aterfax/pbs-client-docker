@@ -13,7 +13,8 @@ LABEL maintainer="Aterfax"
 # Get initial required packages
 # jq, curl and hostname are used by the helper scripts and healthchecks;
 # install them explicitly rather than relying on the base image.
-RUN apt-get update && apt-get install -y wget cron expect nullmailer bsd-mailx ca-certificates curl jq hostname
+RUN apt-get update && apt-get install -y --no-install-recommends wget cron expect nullmailer bsd-mailx ca-certificates curl jq hostname && \
+rm -rf /var/lib/apt/lists/*
 
 # Get the Proxmox signing keys and add to trust store
 RUN curl -fsSL -o /usr/share/keyrings/proxmox-archive-keyring.gpg https://enterprise.proxmox.com/debian/proxmox-archive-keyring-trixie.gpg && \
@@ -21,7 +22,7 @@ printf 'Types: deb\nURIs: http://download.proxmox.com/debian/pbs-client\nSuites:
 
 # Run updates, installs and clean up to minimise image size
 RUN apt-get update && \
-apt-get install -y proxmox-backup-client && \
+apt-get install -y --no-install-recommends proxmox-backup-client && \
 apt-get autoclean -y && \
 apt-get autoremove -y && \
 rm -rf /var/lib/apt/lists/* && \
@@ -69,7 +70,7 @@ RUN chmod +x /usr/local/sbin/*
 HEALTHCHECK --interval=1m --timeout=10s --start-period=2m --retries=3 \
     CMD ["/usr/local/sbin/healthcheck"]
 
-COPY ./src/branding.txt /etc/s6-overlay/s6-rc.d/init-adduser/branding
+COPY ./src/branding.txt /etc/s6-overlay/s6-rc.d/init-adduser/branding
 
 # Highly experimental S3 FUSE variant. Published only under the
 # *-experimental-s3 tag family; the standard image above (the default
@@ -77,7 +78,7 @@ COPY ./src/branding.txt /etc/s6-overlay/s6-rc.d/init-adduser/branding
 # --target experimental-s3. rclone is pinned; the multi-arch image
 # resolves to the build platform.
 FROM base AS experimental-s3
-RUN apt-get update && apt-get install -y fuse3 && \
+RUN apt-get update && apt-get install -y --no-install-recommends fuse3 && \
 apt-get autoclean -y && \
 rm -rf /var/lib/apt/lists/* && \
 rm -rf /var/cache/apt/archives
