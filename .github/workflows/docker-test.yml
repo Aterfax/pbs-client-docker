@@ -94,6 +94,17 @@ jobs:
       - name: Test S3 FUSE mount include.
         run: bash docker/src/tests/test-s3-mount.sh
 
+      - name: Test hardened compose example.
+        run: bash docker/src/tests/test-hardened-compose.sh
+
+      - name: Validate compose examples.
+        run: |
+          touch docker-compose/.env
+          docker compose -f docker-compose/docker-compose.yml config -q
+          docker compose -f docker-compose/docker-compose.hardened.yml config -q
+          rm docker-compose/.env
+
+
       # setup Docker build action
       - name: Set up Docker Buildx
         id: buildx

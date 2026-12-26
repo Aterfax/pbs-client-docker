@@ -63,7 +63,10 @@ EOF
 chmod 600 /etc/nullmailer/remotes
 
 echo "${SMTP_FROM}" >/etc/nullmailer/sendmail
-hostname >/etc/mailname
+# Tolerate a read-only root filesystem (hardened compose profile):
+# SMTP_FROM is configured explicitly, mailname is only a fallback.
+{ hostname >/etc/mailname; } 2>/dev/null || \
+    echo "Warning: could not write /etc/mailname (read-only filesystem?)."
 
 mkdir -p /var/spool/nullmailer/queue
 mkdir -p /var/spool/nullmailer/tmp
